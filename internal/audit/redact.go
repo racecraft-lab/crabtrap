@@ -32,6 +32,7 @@ type secretPattern struct {
 
 var tokenFieldMarkers = []string{"refresh_token", "access_token", "client_secret"}
 var urlUserinfo = regexp.MustCompile(`^((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/?#]+@`)
+var embeddedURL = regexp.MustCompile(`['(]?(?:[A-Za-z][A-Za-z0-9+.-]*:)?/[^\s"<>\\\x60]+`)
 
 // Match named fields before standalone secrets so the complete value is
 // removed even when it contains another pinned pattern.
@@ -80,10 +81,15 @@ func RedactHeaders(headers http.Header) http.Header {
 	clean := headers.Clone()
 	for name, values := range clean {
 		isCredential := IsCredentialHeader(name)
+		name = strings.ToLower(name)
+		isURL := name == "location" || name == "referer" || name == "content-location"
 		for i, value := range values {
-			if isCredential {
+			switch {
+			case isCredential:
 				values[i] = redacted
-			} else {
+			case isURL:
+				values[i] = RedactURL(value)
+			default:
 				values[i] = RedactText(value)
 			}
 		}
@@ -91,8 +97,11 @@ func RedactHeaders(headers http.Header) http.Header {
 	return clean
 }
 
-// RedactText masks pinned secret patterns while retaining token field names.
+// RedactText masks credentials in embedded URLs and pinned secret patterns.
 func RedactText(text string) string {
+	if strings.Contains(text, "/") && strings.ContainsAny(text, "?@") {
+		text = embeddedURL.ReplaceAllStringFunc(text, redactEmbeddedURL)
+	}
 	for _, pattern := range secretPatterns {
 		if pattern.mayMatch(text) && pattern.expression.MatchString(text) {
 			text = pattern.expression.ReplaceAllString(text, pattern.replacement)
@@ -101,8 +110,30 @@ func RedactText(text string) string {
 	return text
 }
 
+func redactEmbeddedURL(rawURL string) string {
+	// Preserve prose delimiters while allowing them inside URLs.
+	var open, close string
+	switch rawURL[0] {
+	case '(':
+		open, close = "(", ")"
+	case '\'':
+		open, close = "'", "'"
+	}
+	rawURL = strings.TrimPrefix(rawURL, open)
+	rawURL, closed := strings.CutSuffix(rawURL, close)
+	if !closed {
+		close = ""
+	}
+	return open + redactURLCredentials(rawURL) + close
+}
+
 // RedactURL masks URL credentials and pinned secret patterns for logging.
 func RedactURL(rawURL string) string {
+	return RedactText(redactURLCredentials(rawURL))
+}
+
+// Work on the raw URL so malformed escapes in parse errors can still be masked.
+func redactURLCredentials(rawURL string) string {
 	rawURL = urlUserinfo.ReplaceAllString(rawURL, "${1}"+redacted+"@")
 	queryEnd := strings.IndexByte(rawURL, '#')
 	if queryEnd < 0 {
@@ -110,7 +141,7 @@ func RedactURL(rawURL string) string {
 	}
 	base, query, hasQuery := strings.Cut(rawURL[:queryEnd], "?")
 	if !hasQuery {
-		return RedactText(rawURL)
+		return rawURL
 	}
 
 	// Keep the original query order, spelling, and encoding.
@@ -129,7 +160,7 @@ func RedactURL(rawURL string) string {
 			parameters[i] = key + "=" + redacted
 		}
 	}
-	return RedactText(base + "?" + strings.Join(parameters, "&") + rawURL[queryEnd:])
+	return base + "?" + strings.Join(parameters, "&") + rawURL[queryEnd:]
 }
 
 // RedactEntry sanitizes an audit copy before it is persisted or broadcast.

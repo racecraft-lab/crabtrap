@@ -2,7 +2,10 @@ package proxy
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -94,6 +97,35 @@ func TestAuditRedactionIntegration(t *testing.T) {
 				t.Error("audit file lacks the expected redaction")
 			}
 		})
+	}
+}
+
+func TestAuditRedactsForwardDialError(t *testing.T) {
+	handler := newStreamingTestHandler(t, filepath.Join(t.TempDir(), "audit.jsonl"))
+	dialErr := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("fixture dial failure")}
+	handler.client.Transport = &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, dialErr
+		},
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://fixture:pass@127.0.0.1/resource?token=value&view=full", nil)
+	resp := handler.processRequest(req, "redaction-dial-failure", time.Now(), req.Context())
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("response status = %d, want 502", resp.StatusCode)
+	}
+
+	rows := handler.auditReader.Query(admin.AuditFilter{Limit: 2})
+	if len(rows) != 1 {
+		t.Fatalf("audit rows = %d, want 1", len(rows))
+	}
+	wantErr := &url.Error{
+		Op:  "Get",
+		URL: "http://[REDACTED]@127.0.0.1/resource?token=[REDACTED]&view=full",
+		Err: dialErr,
+	}
+	if rows[0].Error != wantErr.Error() {
+		t.Error("stored forward error lacks the expected URL redaction")
 	}
 }
 

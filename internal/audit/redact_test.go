@@ -1,7 +1,9 @@
 package audit
 
 import (
+	"errors"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -30,6 +32,12 @@ func TestRedactText(t *testing.T) {
 		{"refresh param", "refresh_token=" + secret + "&other=yes", "refresh_token=[REDACTED]&other=yes"},
 		{"access param", "access_token=" + secret + "&other=yes", "access_token=[REDACTED]&other=yes"},
 		{"client secret param", "client_secret=" + secret + "&other=yes", "client_secret=[REDACTED]&other=yes"},
+		{"embedded URLs", `see (https://fixture:pass@example.com/a?api_key=one&keep=yes) or <//example.test/b?secret=two>`,
+			`see (https://[REDACTED]@example.com/a?api_key=[REDACTED]&keep=yes) or <//example.test/b?secret=[REDACTED]>`},
+		{"embedded relative path", `open "/resource?password=one&apikey=two"`, `open "/resource?password=[REDACTED]&apikey=[REDACTED]"`},
+		{"parse error", `parse "https://fixture:pass@example.test/%zz?%74oken=value": invalid URL escape "%zz"`,
+			`parse "https://[REDACTED]@example.test/%zz?%74oken=[REDACTED]": invalid URL escape "%zz"`},
+		{"apostrophe in query", `https://example.com/?token=one'two`, `https://example.com/?token=[REDACTED]`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			const prefix, suffix = "before ", " after"
@@ -41,14 +49,14 @@ func TestRedactText(t *testing.T) {
 }
 
 func TestRedactTextLeavesPlainText(t *testing.T) {
-	text := "event: message\ndata: {\"message\":\"hello\"}\n\n"
+	text := "event: message\ndata: {\"message\":\"hello\",\"token\":\"fixture\"}\n\n"
 	if got := RedactText(text); got != text {
 		t.Errorf("plain SSE changed to %q", got)
 	}
 }
 
 func TestRedactTextIdempotent(t *testing.T) {
-	text := `{"access_token":"Bearer ` + strings.Repeat("a", 24) + `"} /?client_secret=value&view=full`
+	text := `{"access_token":"Bearer ` + strings.Repeat("a", 24) + `"} /?client_secret=value&view=full (https://user:pass@example.com/?token=value)`
 	once := RedactText(text)
 	if twice := RedactText(once); twice != once {
 		t.Error("a second pass changed the redacted text")
@@ -126,6 +134,39 @@ func TestRedactEntryURL(t *testing.T) {
 				t.Error("a second pass changed the redacted URL")
 			}
 		})
+	}
+}
+
+func TestRedactURLHeaders(t *testing.T) {
+	headers := http.Header{
+		"Location":         {"https://user:pass@example.com/a?token=one"},
+		"referer":          {"//example.test/b?password=two"},
+		"Content-Location": {"resource?secret=three"},
+		"X-Link":           {"see <https://example.com/c?apikey=four&view=full>"},
+	}
+	want := http.Header{
+		"Location":         {"https://[REDACTED]@example.com/a?token=[REDACTED]"},
+		"referer":          {"//example.test/b?password=[REDACTED]"},
+		"Content-Location": {"resource?secret=[REDACTED]"},
+		"X-Link":           {"see <https://example.com/c?apikey=[REDACTED]&view=full>"},
+	}
+	if got := RedactHeaders(headers); !reflect.DeepEqual(got, want) {
+		t.Error("URL header credentials were not redacted")
+	}
+}
+
+func TestRedactEntryURLError(t *testing.T) {
+	dialErr := &url.Error{
+		Op:  "Get",
+		URL: "http://fixture:pass@127.0.0.1/resource?token=value&view=full",
+		Err: errors.New("dial tcp: fixture dial failure"),
+	}
+	entry := types.AuditEntry{Error: dialErr.Error(), LLMReason: "request to " + dialErr.URL}
+	RedactEntry(&entry)
+	const wantURL = "http://[REDACTED]@127.0.0.1/resource?token=[REDACTED]&view=full"
+	dialErr.URL = wantURL
+	if entry.Error != dialErr.Error() || entry.LLMReason != "request to "+wantURL {
+		t.Error("embedded URL credentials were not redacted")
 	}
 }
 

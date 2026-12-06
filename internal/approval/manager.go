@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brexhq/CrabTrap/internal/audit"
 	"github.com/brexhq/CrabTrap/internal/judge"
 	"github.com/brexhq/CrabTrap/pkg/types"
 )
@@ -252,7 +253,7 @@ func requestBodyForApproval(ctx context.Context, req *http.Request) ([]byte, err
 // llmFallback handles the case where the LLM judge is unavailable or returns no valid decision.
 func (m *Manager) llmFallback(ctx context.Context, req *http.Request, requestID string, apiInfo *types.APIInfo, body []byte) (types.ApprovalDecision, []byte, error) {
 	if m.fallbackMode == "passthrough" {
-		slog.Warn("SECURITY EVALUATION SKIPPED: LLM judge unavailable, request auto-approved via passthrough fallback", "request_id", requestID, "method", req.Method, "url", req.URL.String())
+		slog.Warn("SECURITY EVALUATION SKIPPED: LLM judge unavailable, request auto-approved via passthrough fallback", "request_id", requestID, "method", req.Method, "url", audit.RedactURL(req.URL.String()))
 		return types.ApprovalDecision{
 			Decision:   types.DecisionAllow,
 			ApprovedBy: "llm-fallback",

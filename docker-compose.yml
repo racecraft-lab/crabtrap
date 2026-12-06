@@ -8,6 +8,7 @@ services:
       DATABASE_URL: postgres://crabtrap:secret@postgres:5432/crabtrap
     volumes:
       - certs:/app/certs
+      - ./config/gateway.yaml:/app/config/gateway.yaml:ro
     depends_on:
       postgres:
         condition: service_healthy

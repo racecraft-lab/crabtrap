@@ -33,6 +33,8 @@ make build
 ### Running Locally
 
 ```bash
+cp config/gateway.yaml.example config/gateway.yaml
+
 # Recommended: start both backend and frontend with hot-reload
 make dev
 

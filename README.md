@@ -16,7 +16,7 @@ If you run AI agents that call external services — Slack, Gmail, GitHub, or an
 
 CrabTrap runs as a Docker container alongside PostgreSQL and requires a YAML configuration file. Copy `config/gateway.yaml.example` to `config/gateway.yaml` before starting the container. For the local connectivity check below, set `approval.mode` to `passthrough` and `llm_judge.enabled` to `false`. Passthrough allows every request.
 
-Add this read-only mount under `crabtrap.volumes` in `docker-compose.yml`.
+The Compose file includes this read-only mount under `crabtrap.volumes`.
 
 ```yaml
 - ./config/gateway.yaml:/app/config/gateway.yaml:ro

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -258,7 +259,7 @@ func main() {
 		alertStore:     alertStore,
 		alertService:   alertService,
 		serverCtx:      serverCtx,
-		port:           8081,
+		listen:         cfg.Admin.Listen,
 		devMode:        *devMode,
 		secureCookie:   cfg.Admin.SecureCookie,
 	})
@@ -361,7 +362,7 @@ type adminAPIConfig struct {
 	alertStore     alerting.Store
 	alertService   *alerting.Service
 	serverCtx      context.Context
-	port           int
+	listen         string
 	devMode        bool
 	secureCookie   bool // set Secure flag on auth cookies (enable behind TLS proxy)
 }
@@ -397,19 +398,25 @@ func startAdminAPI(cfg adminAPIConfig) *http.Server {
 	mux.Handle("/", serveWebUI(cfg.devMode))
 
 	server := &http.Server{
-		Addr:         fmt.Sprintf(":%d", cfg.port),
+		Addr:         cfg.listen,
 		Handler:      mux,
 		ReadTimeout:  120 * time.Second,
 		WriteTimeout: 10 * time.Minute, // SSE suggest-policy can stream for several minutes
 		IdleTimeout:  120 * time.Second,
 	}
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		slog.Error("admin API error", "listen", cfg.listen, "error", err)
+		return server
+	}
+	server.Addr = listener.Addr().String()
 
 	go func() {
-		slog.Info("starting admin API", "port", cfg.port)
-		slog.Info("web UI available", "url", fmt.Sprintf("http://localhost:%d/", cfg.port))
-		slog.Info("SSE events available", "url", fmt.Sprintf("http://localhost:%d/admin/events", cfg.port))
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			slog.Error("admin API error", "error", err)
+		slog.Info("starting admin API", "listen", server.Addr)
+		slog.Info("web UI available", "listen", server.Addr, "path", "/")
+		slog.Info("SSE events available", "listen", server.Addr, "path", "/admin/events")
+		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+			slog.Error("admin API error", "listen", server.Addr, "error", err)
 		}
 	}()
 

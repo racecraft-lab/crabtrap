@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brexhq/CrabTrap/internal/admin"
 	"github.com/brexhq/CrabTrap/internal/llmpolicy"
@@ -68,6 +71,27 @@ func adminReq(t *testing.T, env adminTestEnv, method, path, body string) *httpte
 }
 
 // ---- Health ----
+
+func TestStartAdminAPIUsesListen(t *testing.T) {
+	loopback := net.IPv6loopback.String()
+	server := startAdminAPI(adminAPIConfig{listen: net.JoinHostPort(loopback, "0")})
+	t.Cleanup(func() { _ = server.Close() })
+
+	host, port, err := net.SplitHostPort(server.Addr)
+	if err != nil || host != loopback || port == "" || port == "0" {
+		t.Fatalf("admin bound address = %q, want loopback and an assigned port", server.Addr)
+	}
+	endpoint := url.URL{Scheme: "http", Host: server.Addr, Path: "/admin/health"}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(endpoint.String())
+	if err != nil {
+		t.Fatalf("request admin health endpoint: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("admin health returned %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+}
 
 func TestHealthEndpoint(t *testing.T) {
 	env := setupAdminAPI(t)

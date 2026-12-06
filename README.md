@@ -93,6 +93,7 @@ The gateway exits if the configuration file is missing, empty, invalid YAML, or 
 | `llm_judge` | Provider, model IDs, fallback mode (`deny`/`passthrough`), circuit breaker |
 | `database` | PostgreSQL connection URL (supports `${DATABASE_URL}` expansion) |
 | `audit` | Output destination: `stderr` (default), `stdout`, or a file path |
+| `admin` | `listen` sets the admin API bind address in `host:port` form (default `:8081` on all interfaces) |
 | `alerting` | Enable denial notifications, cooldown duration |
 | `log_level` | `debug`, `info` (default), `warn`, `error` |
 

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -455,6 +456,28 @@ llm_judge:
 			t.Fatal("explicit zero thresholds must survive loading and defaults")
 		}
 	})
+}
+
+func TestAdminListenDefault(t *testing.T) {
+	cfg := mustLoadConfig(t, rulesModeYAML)
+	if cfg.Admin.Listen != ":8081" {
+		t.Errorf("admin.listen = %q, want :8081", cfg.Admin.Listen)
+	}
+}
+
+func TestAdminListenFromYAML(t *testing.T) {
+	listen := net.JoinHostPort(net.IPv6loopback.String(), "0")
+	cfg := mustLoadConfig(t, "admin:\n  listen: \""+listen+"\"\n")
+	if cfg.Admin.Listen != listen {
+		t.Errorf("admin.listen = %q, want %q", cfg.Admin.Listen, listen)
+	}
+}
+
+func TestAdminListenInvalid(t *testing.T) {
+	loopback := net.IPv6loopback.String()
+	for _, listen := range []string{loopback, net.JoinHostPort(loopback, "")} {
+		assertLoadError(t, "admin:\n  listen: \""+listen+"\"\n", "admin.listen")
+	}
 }
 
 func TestDefaultConfigIsValid(t *testing.T) {

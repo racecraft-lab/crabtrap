@@ -22,7 +22,8 @@ type DatabaseConfig struct {
 
 // AdminConfig contains settings for the admin web UI and API.
 type AdminConfig struct {
-	SecureCookie bool `yaml:"secure_cookie"` // set Secure flag on auth cookies (enable behind TLS proxy)
+	SecureCookie bool   `yaml:"secure_cookie"` // set Secure flag on auth cookies (enable behind TLS proxy)
+	Listen       string `yaml:"listen"`        // host:port, default ":8081"
 }
 
 // ObservabilityConfig groups optional observability features.
@@ -205,6 +206,9 @@ func (c *Config) expandEnvVars() {
 func (c *Config) applyDefaults() {
 	if c.Proxy.Port == 0 {
 		c.Proxy.Port = 8080
+	}
+	if c.Admin.Listen == "" {
+		c.Admin.Listen = ":8081"
 	}
 	if c.Proxy.ReadTimeout == 0 {
 		c.Proxy.ReadTimeout = 600 * time.Second
@@ -414,6 +418,12 @@ func (c *Config) validate() error {
 	}
 	if c.Proxy.RateLimitBurst < 0 {
 		return fmt.Errorf("rate_limit_burst must be non-negative (got %d)", c.Proxy.RateLimitBurst)
+	}
+
+	if listen := c.Admin.Listen; listen != "" {
+		if _, port, err := net.SplitHostPort(listen); err != nil || port == "" {
+			return fmt.Errorf("admin.listen %q is not a valid host:port", listen)
+		}
 	}
 
 	if c.Observability.Metrics.Enabled {

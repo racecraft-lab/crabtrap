@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -72,6 +73,79 @@ database:
 
 	if config.Database.URL != "postgres://localhost/test" {
 		t.Errorf("Expected database URL to be expanded, got '%s'", config.Database.URL)
+	}
+}
+
+func TestLoadMissingFileFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.yaml")
+	cfg, err := Load(path)
+	if cfg != nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load of missing config returned config=%t, error=%v", cfg != nil, err)
+	}
+}
+
+func TestLoadEmptyFileFails(t *testing.T) {
+	for _, tt := range []struct {
+		name, content string
+	}{
+		{"empty", ""},
+		{"whitespace", " \t\n"},
+		{"comment only", "# gateway configuration\n"},
+		{"null", "null\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertLoadError(t, tt.content, "is empty")
+		})
+	}
+}
+
+func TestLoadMalformedYAMLFails(t *testing.T) {
+	for _, tt := range []struct {
+		name, content string
+	}{
+		{"first document", "approval: [\n"},
+		{"after valid document", "approval:\n  mode: passthrough\n---\nproxy: [\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertLoadError(t, tt.content, "failed to parse config file")
+		})
+	}
+}
+
+func TestLoadMultipleDocumentsFails(t *testing.T) {
+	assertLoadError(t, "approval:\n  mode: passthrough\n---\napproval:\n  mode: llm\n", "exactly one YAML document")
+}
+
+func TestLoadUnknownKeyFails(t *testing.T) {
+	for _, tt := range []struct {
+		name, content, field string
+	}{
+		{"top level", "aproval:\n  mode: passthrough\n", "aproval"},
+		{"nested", "approval:\n  mdoe: passthrough\n", "mdoe"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertLoadError(t, tt.content, "field "+tt.field+" not found")
+		})
+	}
+}
+
+func TestLoadExampleConfig(t *testing.T) {
+	const databaseURL = "postgres:///crabtrap"
+	t.Setenv("DATABASE_URL", databaseURL)
+	cfg, err := Load(filepath.Join("..", "..", "config", "gateway.yaml.example"))
+	if err != nil {
+		t.Fatalf("Load example config: %v", err)
+	}
+	if cfg.Database.URL != databaseURL {
+		t.Error("example config did not expand DATABASE_URL")
+	}
+}
+
+func assertLoadError(t *testing.T, content, want string) {
+	t.Helper()
+	cfg, err := loadTestConfig(t, content)
+	if cfg != nil || err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load returned config=%t, error=%v, want no config and error containing %q", cfg != nil, err, want)
 	}
 }
 
@@ -487,16 +561,21 @@ observability:
 // mustLoadConfig writes content to a tmp file, loads it, and fails the test on error.
 func mustLoadConfig(t *testing.T, content string) *Config {
 	t.Helper()
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
+	cfg, err := loadTestConfig(t, content)
+	if err == nil {
+		return cfg
+	}
+	t.Fatalf("Load: %v", err)
+	return nil
+}
+
+func loadTestConfig(t *testing.T, content string) (*Config, error) {
+	t.Helper()
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
 		t.Fatalf("Failed to write test config: %v", err)
 	}
-	cfg, err := Load(configPath)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	return cfg
+	return Load(configPath)
 }
 
 func TestValidateApprovalModeRejectsManual(t *testing.T) {

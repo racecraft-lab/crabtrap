@@ -1,9 +1,9 @@
 package config
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
-	"log/slog"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -148,31 +148,31 @@ type SlackConfig struct {
 	BotToken string `yaml:"bot_token"`
 }
 
-// Load reads and parses the configuration file. If the file does not exist,
-// it falls back to passthrough defaults so the gateway can start without a
-// config file (e.g. Docker quickstart).
+// Load reads a required YAML configuration file and rejects unknown keys.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			slog.Warn("config file not found, using defaults (passthrough mode)", "path", path)
-			cfg := &Config{
-				Approval: ApprovalConfig{Mode: "passthrough"},
-			}
-			cfg.LLMJudge.Enabled = false
-			cfg.Database.URL = "${DATABASE_URL}"
-			cfg.expandEnvVars()
-			cfg.applyDefaults()
-			if err := cfg.validate(); err != nil {
-				return nil, fmt.Errorf("invalid default configuration: %w", err)
-			}
-			return cfg, nil
-		}
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("config file %q is empty", path)
+	}
 
-	config := &Config{}
-	if err := yaml.Unmarshal(data, config); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	var config *Config
+	if err := decoder.Decode(&config); err != nil && err != io.EOF {
+		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	}
+	if config == nil {
+		return nil, fmt.Errorf("config file %q is empty", path)
+	}
+	// Check the rest of the file so a valid first document cannot hide trailing YAML.
+	switch err := decoder.Decode(&yaml.Node{}); err {
+	case nil:
+		return nil, fmt.Errorf("config file %q must contain exactly one YAML document", path)
+	case io.EOF:
+	default:
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
 

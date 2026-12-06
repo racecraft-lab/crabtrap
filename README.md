@@ -14,7 +14,13 @@ If you run AI agents that call external services — Slack, Gmail, GitHub, or an
 
 ## Quickstart
 
-CrabTrap runs as a Docker container alongside PostgreSQL. See [QUICKSTART.md](QUICKSTART.md) for the full walkthrough — the short version:
+CrabTrap runs as a Docker container alongside PostgreSQL and requires a YAML configuration file. Copy `config/gateway.yaml.example` to `config/gateway.yaml` before starting the container. For the local connectivity check below, set `approval.mode` to `passthrough` and `llm_judge.enabled` to `false`. Passthrough allows every request.
+
+Add this read-only mount under `crabtrap.volumes` in `docker-compose.yml`.
+
+```yaml
+- ./config/gateway.yaml:/app/config/gateway.yaml:ro
+```
 
 ```bash
 docker compose up -d                                                    # start CrabTrap + Postgres
@@ -76,6 +82,8 @@ The proxy listens on `localhost:8080`, the admin UI is at `localhost:8081` and y
 - **Does not inspect WebSocket frames** — only the WebSocket upgrade request is evaluated. Once upgraded, frames pass through uninspected.
 
 ## Configuration
+
+The gateway exits if the configuration file is missing, empty, invalid YAML, or contains unknown keys. Put all settings in one YAML document.
 
 | Section | Key Settings |
 |---|---|

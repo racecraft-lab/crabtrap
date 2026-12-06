@@ -230,6 +230,34 @@ func (r *PGAuditReader) UpdateResponse(requestID string, responseStatus int, res
 	return nil
 }
 
+// DeleteOlderThan deletes expired audit rows and their dependent records in one transaction.
+func (r *PGAuditReader) DeleteOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin audit retention transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM audit_labels WHERE entry_id IN (SELECT id FROM audit_log WHERE timestamp < $1)
+	`, cutoff); err != nil {
+		return 0, fmt.Errorf("delete expired audit labels: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM eval_results WHERE entry_id IN (SELECT id FROM audit_log WHERE timestamp < $1)
+	`, cutoff); err != nil {
+		return 0, fmt.Errorf("delete expired eval results: %w", err)
+	}
+	deleted, err := tx.Exec(ctx, `DELETE FROM audit_log WHERE timestamp < $1`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired audit rows: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit audit retention transaction: %w", err)
+	}
+	return deleted.RowsAffected(), nil
+}
+
 // buildAuditQueryConditions builds the WHERE clause components for audit_log
 // queries. Returns conditions, argument slice, and the next positional index.
 func buildAuditQueryConditions(filter AuditFilter) (conds []string, args []interface{}, idx int) {

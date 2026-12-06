@@ -242,6 +242,8 @@ func main() {
 	serverCtx, serverCancel := context.WithCancel(ctx)
 	defer serverCancel()
 
+	go admin.RunAuditRetention(serverCtx, pgAuditReader, time.Now)
+
 	// Start admin API in background.
 	adminServer := startAdminAPI(adminAPIConfig{
 		auditReader:    pgAuditReader,

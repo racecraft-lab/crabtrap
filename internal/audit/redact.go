@@ -2,6 +2,7 @@ package audit
 
 import (
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -30,6 +31,7 @@ type secretPattern struct {
 }
 
 var tokenFieldMarkers = []string{"refresh_token", "access_token", "client_secret"}
+var urlUserinfo = regexp.MustCompile(`^((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/?#]+@`)
 
 // Match named fields before standalone secrets so the complete value is
 // removed even when it contains another pinned pattern.
@@ -99,13 +101,44 @@ func RedactText(text string) string {
 	return text
 }
 
+// RedactURL masks URL credentials and pinned secret patterns for logging.
+func RedactURL(rawURL string) string {
+	rawURL = urlUserinfo.ReplaceAllString(rawURL, "${1}"+redacted+"@")
+	queryEnd := strings.IndexByte(rawURL, '#')
+	if queryEnd < 0 {
+		queryEnd = len(rawURL)
+	}
+	base, query, hasQuery := strings.Cut(rawURL[:queryEnd], "?")
+	if !hasQuery {
+		return RedactText(rawURL)
+	}
+
+	// Keep the original query order, spelling, and encoding.
+	parameters := strings.Split(query, "&")
+	for i, parameter := range parameters {
+		key, _, hasValue := strings.Cut(parameter, "=")
+		if !hasValue {
+			continue
+		}
+		name, err := url.QueryUnescape(key)
+		if err != nil {
+			continue
+		}
+		switch strings.ToLower(name) {
+		case "api_key", "apikey", "token", "password", "secret":
+			parameters[i] = key + "=" + redacted
+		}
+	}
+	return RedactText(base + "?" + strings.Join(parameters, "&") + rawURL[queryEnd:])
+}
+
 // RedactEntry sanitizes an audit copy before it is persisted or broadcast.
 func RedactEntry(entry *types.AuditEntry) {
 	entry.RequestHeaders = RedactHeaders(entry.RequestHeaders)
 	entry.ResponseHeaders = RedactHeaders(entry.ResponseHeaders)
 	entry.RequestBody = RedactText(entry.RequestBody)
 	entry.ResponseBody = RedactText(entry.ResponseBody)
-	entry.URL = RedactText(entry.URL)
+	entry.URL = RedactURL(entry.URL)
 	entry.Error = RedactText(entry.Error)
 	entry.LLMReason = RedactText(entry.LLMReason)
 }

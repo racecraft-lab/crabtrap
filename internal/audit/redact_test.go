@@ -104,6 +104,31 @@ func TestRedactHeaders(t *testing.T) {
 	}
 }
 
+func TestRedactEntryURL(t *testing.T) {
+	for _, tt := range []struct {
+		name, url, want string
+	}{
+		{"userinfo", "https://user:pass%40word@192.0.2.10:8443/resource", "https://[REDACTED]@192.0.2.10:8443/resource"},
+		{"query parameters", "/resource?API_KEY=one&apikey=two&ToKeN=three&password=four&secret=five&token=six&csrf_token=visible#section",
+			"/resource?API_KEY=[REDACTED]&apikey=[REDACTED]&ToKeN=[REDACTED]&password=[REDACTED]&secret=[REDACTED]&token=[REDACTED]&csrf_token=visible#section"},
+		{"encoded query name", "/resource?%74oken=one%26two&other=keep%20me", "/resource?%74oken=[REDACTED]&other=keep%20me"},
+		{"no credentials", "https://192.0.2.10/user@resource?csrf_token=visible&next=?token=visible#?secret=visible",
+			"https://192.0.2.10/user@resource?csrf_token=visible&next=?token=visible#?secret=visible"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := types.AuditEntry{URL: tt.url}
+			RedactEntry(&entry)
+			if entry.URL != tt.want {
+				t.Error("URL redaction did not mask only the expected credentials")
+			}
+			RedactEntry(&entry)
+			if entry.URL != tt.want {
+				t.Error("a second pass changed the redacted URL")
+			}
+		})
+	}
+}
+
 func TestRedactEntry(t *testing.T) {
 	credential := "Bearer " + strings.Repeat("a", 24)
 	entry := types.AuditEntry{

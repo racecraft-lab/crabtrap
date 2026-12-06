@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +39,8 @@ func TestAuditRedactionIntegration(t *testing.T) {
 			cookie := "session=" + secret
 			key := "s" + "k-" + secret
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") != authorization || r.URL.Query().Get("access_token") != secret {
+				if r.Header.Get("Authorization") != authorization || r.URL.Query().Get("access_token") != secret ||
+					r.URL.Query().Get("token") != secret {
 					t.Error("proxy altered the request credentials before forwarding")
 				}
 				gotBody, err := io.ReadAll(r.Body)
@@ -57,7 +59,9 @@ func TestAuditRedactionIntegration(t *testing.T) {
 
 			auditFile := filepath.Join(t.TempDir(), "audit.jsonl")
 			handler := newStreamingTestHandler(t, auditFile)
-			req := httptest.NewRequest(http.MethodPost, upstream.URL+"/resource?access_token="+secret, strings.NewReader(body))
+			req := httptest.NewRequest(http.MethodPost, upstream.URL+"/resource?access_token="+secret+"&token="+secret, strings.NewReader(body))
+			req.URL.User = url.UserPassword("fixture-user", secret)
+			wantURL := strings.Replace(upstream.URL, "://", "://[REDACTED]@", 1) + "/resource?access_token=[REDACTED]&token=[REDACTED]"
 			req.Header.Set("Authorization", authorization)
 			req.Header.Set("X-Trace", "trace "+key)
 			// Keep the upstream encoding on the wire for compressed test cases.
@@ -79,14 +83,14 @@ func TestAuditRedactionIntegration(t *testing.T) {
 				row.RequestHeaders.Get("X-Trace") != "trace [REDACTED]" || row.ResponseHeaders.Get("X-Trace") != "trace [REDACTED]" {
 				t.Error("credential or ordinary audit header values were not redacted")
 			}
-			if row.RequestBody != cleanBody || row.ResponseBody != tt.wantAudit || !strings.HasSuffix(row.URL, "?access_token=[REDACTED]") {
+			if row.RequestBody != cleanBody || row.ResponseBody != tt.wantAudit || row.URL != wantURL {
 				t.Error("stored audit bodies or URL lack the expected redaction")
 			}
 			fileData, err := os.ReadFile(auditFile)
 			if err != nil {
 				t.Fatalf("read audit file: %v", err)
 			}
-			if bytes.Contains(fileData, []byte(secret)) || !bytes.Contains(fileData, []byte("[REDACTED]")) {
+			if bytes.Contains(fileData, []byte(secret)) || !bytes.Contains(fileData, []byte(wantURL)) {
 				t.Error("audit file lacks the expected redaction")
 			}
 		})

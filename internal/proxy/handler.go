@@ -860,7 +860,7 @@ func (h *Handler) serveTLS(tlsConn *tls.Conn, tunnelID string, auth proxyAuth, c
 		requestID := generateRequestID()
 		startTime := time.Now()
 
-		slog.Debug("processing request in tunnel", "request_id", requestID, "tunnel_id", tunnelID, "method", req.Method, "url", audit.RedactText(req.URL.String()))
+		slog.Debug("processing request in tunnel", "request_id", requestID, "tunnel_id", tunnelID, "method", req.Method, "url", audit.RedactURL(req.URL.String()))
 
 		// Fix request URL (ReadRequest doesn't set scheme/host)
 		req.URL.Scheme = "https"
@@ -1261,7 +1261,7 @@ func closeWrite(c net.Conn) {
 // handleWebSocketUpgrade handles an approved WebSocket upgrade by dialing
 // upstream, forwarding the upgrade handshake, and relaying bytes bidirectionally.
 func (h *Handler) handleWebSocketUpgrade(clientConn net.Conn, clientBuf io.Reader, r *http.Request, requestID string, startTime time.Time, userID string, decision types.ApprovalDecision, llmResponseID string, ctx context.Context) {
-	slog.Debug("WebSocket upgrade", "request_id", requestID, "url", audit.RedactText(r.URL.String()))
+	slog.Debug("WebSocket upgrade", "request_id", requestID, "url", audit.RedactURL(r.URL.String()))
 
 	// Dial upstream.
 	var upstreamConn net.Conn
@@ -2092,7 +2092,7 @@ func (h *Handler) logRequestDebug(r *http.Request, headers http.Header, body []b
 	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		return
 	}
-	slog.Debug("request", "request_id", requestID, "method", r.Method, "url", audit.RedactText(r.URL.String()))
+	slog.Debug("request", "request_id", requestID, "method", r.Method, "url", audit.RedactURL(r.URL.String()))
 	for key, values := range audit.RedactHeaders(headers) {
 		for _, value := range values {
 			if len(value) > 80 {

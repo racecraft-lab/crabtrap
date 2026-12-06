@@ -22,7 +22,9 @@ tls:
   # Generate CA certificate using: ./certs/generate.sh
 
 approval:
-  mode: llm             # llm | passthrough (passthrough records audit logs but skips approval blocking)
+  mode: llm             # llm | rules | passthrough
+  # rules uses static rules only and denies unmatched requests.
+  # passthrough records audit logs and allows every request.
   timeout: 30s          # 30 seconds - how long to wait for approval
 
 audit:

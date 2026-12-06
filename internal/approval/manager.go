@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brexhq/CrabTrap/internal/audit"
 	"github.com/brexhq/CrabTrap/internal/judge"
 	"github.com/brexhq/CrabTrap/pkg/types"
 )
@@ -55,7 +56,7 @@ type DecisionObserver interface {
 // Manager orchestrates the approval decision flow
 type Manager struct {
 	judge        judge.Evaluator // nil if LLM mode disabled
-	mode         string          // "llm" | "passthrough"
+	mode         string          // "llm" | "passthrough" | "rules"
 	fallbackMode string          // "deny" | "passthrough"
 
 	observer DecisionObserver
@@ -99,8 +100,9 @@ func (m *Manager) SetObserver(obs DecisionObserver) {
 }
 
 // CheckApproval checks if a request should be allowed.
-// In "llm" mode every request (including GET) is evaluated by the LLM judge; no caching.
+// In "llm" mode a request that misses static rules can be evaluated by the judge.
 // In "passthrough" mode every request is auto-approved.
+// In "rules" mode static rules decide and requests without a match are denied.
 func (m *Manager) CheckApproval(ctx context.Context, req *http.Request, requestID string, apiInfo *types.APIInfo) (types.ApprovalDecision, []byte, error) {
 	start := time.Now()
 	decision, body, err := m.checkApproval(ctx, req, requestID, apiInfo)
@@ -121,6 +123,9 @@ func (m *Manager) checkApproval(ctx context.Context, req *http.Request, requestI
 			Reason:     "passthrough mode",
 		}, nil, nil
 	}
+	if m.mode == "rules" {
+		return checkApprovalRules(ctx, req)
+	}
 	if m.judge != nil {
 		return m.checkApprovalLLM(ctx, req, requestID, apiInfo)
 	}
@@ -130,6 +135,24 @@ func (m *Manager) checkApproval(ctx context.Context, req *http.Request, requestI
 		Channel:    "system",
 		Reason:     "llm judge not configured",
 	}, nil, nil
+}
+
+func checkApprovalRules(ctx context.Context, req *http.Request) (types.ApprovalDecision, []byte, error) {
+	body, err := requestBodyForApproval(ctx, req)
+	if err != nil {
+		return types.ApprovalDecision{}, nil, err
+	}
+
+	policy, _ := ctx.Value(ContextKeyLLMPolicy).(*types.LLMPolicy)
+	if decision, matched := matchStaticRules(policy, req, true); matched {
+		return staticRuleDecision(decision, policy.ID, "static-rule", "rules"), body, nil
+	}
+	return types.ApprovalDecision{
+		Decision:   types.DecisionDeny,
+		ApprovedBy: "rules",
+		Channel:    "rules",
+		Reason:     "no static rule matched",
+	}, body, nil
 }
 
 // checkApprovalLLM evaluates the request with the LLM judge.
@@ -142,36 +165,8 @@ func (m *Manager) checkApprovalLLM(ctx context.Context, req *http.Request, reque
 	// Retrieve LLM policy from context (set by the proxy handler per-user).
 	policy, _ := ctx.Value(ContextKeyLLMPolicy).(*types.LLMPolicy)
 
-	// Check static rules before invoking the judge. Deny takes priority over allow.
-	if policy != nil && len(policy.StaticRules) > 0 {
-		var hasAllow, hasDeny bool
-		for _, rule := range policy.StaticRules {
-			if staticRuleMatches(rule, req) {
-				if rule.Action == "deny" {
-					hasDeny = true
-				} else {
-					hasAllow = true
-				}
-			}
-		}
-		if hasDeny {
-			return types.ApprovalDecision{
-				Decision:    types.DecisionDeny,
-				ApprovedBy:  "llm-static-rule",
-				Channel:     "llm",
-				Reason:      "matched static deny rule",
-				LLMPolicyID: policy.ID,
-			}, body, nil
-		}
-		if hasAllow {
-			return types.ApprovalDecision{
-				Decision:    types.DecisionAllow,
-				ApprovedBy:  "llm-static-rule",
-				Channel:     "llm",
-				Reason:      "matched static allow rule",
-				LLMPolicyID: policy.ID,
-			}, body, nil
-		}
+	if decision, matched := matchStaticRules(policy, req, false); matched {
+		return staticRuleDecision(decision, policy.ID, "llm-static-rule", "llm"), body, nil
 	}
 
 	if policy == nil || policy.Prompt == "" {
@@ -258,7 +253,7 @@ func requestBodyForApproval(ctx context.Context, req *http.Request) ([]byte, err
 // llmFallback handles the case where the LLM judge is unavailable or returns no valid decision.
 func (m *Manager) llmFallback(ctx context.Context, req *http.Request, requestID string, apiInfo *types.APIInfo, body []byte) (types.ApprovalDecision, []byte, error) {
 	if m.fallbackMode == "passthrough" {
-		slog.Warn("SECURITY EVALUATION SKIPPED: LLM judge unavailable, request auto-approved via passthrough fallback", "request_id", requestID, "method", req.Method, "url", req.URL.String())
+		slog.Warn("SECURITY EVALUATION SKIPPED: LLM judge unavailable, request auto-approved via passthrough fallback", "request_id", requestID, "method", req.Method, "url", audit.RedactURL(req.URL.String()))
 		return types.ApprovalDecision{
 			Decision:   types.DecisionAllow,
 			ApprovedBy: "llm-fallback",
@@ -284,6 +279,37 @@ func (m *Manager) UsesLLM() bool {
 // UsesPassthrough reports whether approvals are bypassed by configuration.
 func (m *Manager) UsesPassthrough() bool {
 	return m.mode == "passthrough"
+}
+
+// matchStaticRules selects a matching deny rule ahead of any matching allow rule.
+// Legacy LLM mode treats any matching non-deny action as allow.
+func matchStaticRules(policy *types.LLMPolicy, req *http.Request, requireExplicitAllow bool) (types.DecisionType, bool) {
+	if policy == nil {
+		return "", false
+	}
+	var decision types.DecisionType
+	for _, rule := range policy.StaticRules {
+		if !staticRuleMatches(rule, req) {
+			continue
+		}
+		if rule.Action == "deny" {
+			return types.DecisionDeny, true
+		}
+		if rule.Action == "allow" || !requireExplicitAllow {
+			decision = types.DecisionAllow
+		}
+	}
+	return decision, decision != ""
+}
+
+func staticRuleDecision(decision types.DecisionType, policyID, approvedBy, channel string) types.ApprovalDecision {
+	return types.ApprovalDecision{
+		Decision:    decision,
+		ApprovedBy:  approvedBy,
+		Channel:     channel,
+		Reason:      "matched static " + strings.ToLower(string(decision)) + " rule",
+		LLMPolicyID: policyID,
+	}
 }
 
 // staticRuleMatches reports whether the given rule matches req.

@@ -14,7 +14,13 @@ If you run AI agents that call external services — Slack, Gmail, GitHub, or an
 
 ## Quickstart
 
-CrabTrap runs as a Docker container alongside PostgreSQL. See [QUICKSTART.md](QUICKSTART.md) for the full walkthrough — the short version:
+CrabTrap runs as a Docker container alongside PostgreSQL and requires a YAML configuration file. Copy `config/gateway.yaml.example` to `config/gateway.yaml` before starting the container. For the local connectivity check below, set `approval.mode` to `passthrough` and `llm_judge.enabled` to `false`. Passthrough allows every request.
+
+The Compose file includes this read-only mount under `crabtrap.volumes`.
+
+```yaml
+- ./config/gateway.yaml:/app/config/gateway.yaml:ro
+```
 
 ```bash
 docker compose up -d                                                    # start CrabTrap + Postgres
@@ -65,28 +71,33 @@ The proxy listens on `localhost:8080`, the admin UI is at `localhost:8081` and y
 - **Policy builder** — an agentic loop that analyzes observed traffic and drafts security policies automatically
 - **Eval system** — replay historical audit log entries against a policy to measure accuracy
 - **Denial alerting** — notifies bot managers when a new URL pattern is denied, deduped with configurable cooldown. See [docs/alerting.md](docs/alerting.md).
+- **Audit redaction** masks credential headers, URL credentials, and known secret patterns before audit entries are stored or broadcast.
 - **Web UI** — audit trail viewer, policy editor, eval results, and agent management
 
 ## What CrabTrap Does NOT Do
 
 - **Not a WAF or inbound firewall** — CrabTrap is a forward proxy (outbound-only) for agent-originated traffic. It does not inspect inbound requests to your services.
-- **Does not redact sensitive data** — the proxy sees all request content in cleartext, including headers like Authorization and Cookie. This is by design; the trust boundary is the proxy itself.
 - **Does not provide human-in-the-loop approval** — there is no approval queue, no Slack prompts, and no escalation path. Decisions are made automatically by static rules and the LLM judge.
 - **Does not filter API responses** — only outbound requests are evaluated. Responses from upstream APIs are streamed back to the agent unexamined.
 - **Does not inspect WebSocket frames** — only the WebSocket upgrade request is evaluated. Once upgraded, frames pass through uninspected.
 
 ## Configuration
 
+The gateway exits if the configuration file is missing, empty, invalid YAML, or contains unknown keys. Put all settings in one YAML document.
+
 | Section | Key Settings |
 |---|---|
 | `proxy` | Port (default 8080), timeouts, rate limits, SSRF CIDR allowlist |
 | `tls` | CA cert/key paths, certificate cache size (default 10,000) |
-| `approval` | Mode: `llm` or `passthrough`, timeout (default 30s) |
+| `approval` | Mode (`llm`, `passthrough`, or `rules`), timeout (default 30s) |
 | `llm_judge` | Provider, model IDs, fallback mode (`deny`/`passthrough`), circuit breaker |
 | `database` | PostgreSQL connection URL (supports `${DATABASE_URL}` expansion) |
 | `audit` | Output destination: `stderr` (default), `stdout`, or a file path |
+| `admin` | `listen` sets the admin API bind address in `host:port` form (default `:8081` on all interfaces) |
 | `alerting` | Enable denial notifications, cooldown duration |
 | `log_level` | `debug`, `info` (default), `warn`, `error` |
+
+In `rules` mode, CrabTrap checks the requesting user's static policy rules and denies requests without a matching allow rule. Matching deny rules take priority. Keep `llm_judge.enabled`, `llm_judge.jev.enabled`, and `alerting.enabled` disabled, and use `llm_judge.fallback_mode: deny`.
 
 See [`config/gateway.yaml.example`](config/gateway.yaml.example) for the full reference with inline comments.
 

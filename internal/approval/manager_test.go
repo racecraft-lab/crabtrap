@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sync"
@@ -38,6 +39,66 @@ func TestCheckApprovalPassthroughMode(t *testing.T) {
 	}
 	if body != nil {
 		t.Fatal("Expected nil body in passthrough mode")
+	}
+}
+
+func TestRulesModeDecisions(t *testing.T) {
+	const policyID = "rules-policy"
+	allow := types.StaticRule{Methods: []string{http.MethodPost}, URLPattern: "/resource", MatchType: "exact", Action: "allow"}
+	deny := types.StaticRule{URLPattern: "/resource", MatchType: "exact", Action: "deny"}
+	malformed := types.StaticRule{URLPattern: "/resource", MatchType: "exact", Action: "review"}
+	missingAction := types.StaticRule{URLPattern: "/resource", MatchType: "exact"}
+	allowDecision := types.ApprovalDecision{
+		Decision: types.DecisionAllow, ApprovedBy: "static-rule", Channel: "rules",
+		Reason: "matched static allow rule", LLMPolicyID: policyID,
+	}
+	denyDecision := types.ApprovalDecision{
+		Decision: types.DecisionDeny, ApprovedBy: "static-rule", Channel: "rules",
+		Reason: "matched static deny rule", LLMPolicyID: policyID,
+	}
+	unmatchedDecision := types.ApprovalDecision{
+		Decision: types.DecisionDeny, ApprovedBy: "rules", Channel: "rules",
+		Reason: "no static rule matched",
+	}
+	for _, tt := range []struct {
+		name, path string
+		rules      []types.StaticRule
+		want       types.ApprovalDecision
+	}{
+		{"allow match", "/resource", []types.StaticRule{allow}, allowDecision},
+		{"deny wins after allow", "/resource", []types.StaticRule{allow, deny}, denyDecision},
+		{"deny wins before allow", "/resource", []types.StaticRule{deny, allow}, denyDecision},
+		{"malformed action", "/resource", []types.StaticRule{malformed}, unmatchedDecision},
+		{"missing action", "/resource", []types.StaticRule{missingAction}, unmatchedDecision},
+		{"no match", "/other", []types.StaticRule{allow}, unmatchedDecision},
+		{"no policy", "/resource", nil, unmatchedDecision},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			callCount := 0
+			manager := NewManager()
+			manager.SetJudge(countingJudge("ALLOW", &callCount), "rules", "deny")
+			ctx := context.Background()
+			if tt.rules != nil {
+				ctx = policyCtxWithRules(policyID, "Allow all requests.", tt.rules)
+			}
+			const payload = `{"message":"test"}`
+			req, err := http.NewRequest(http.MethodPost, tt.path, bytes.NewBufferString(payload))
+			if err != nil {
+				t.Fatalf("create request: %v", err)
+			}
+			decision, body, err := manager.CheckApproval(ctx, req, "rules-request", nil)
+			if err != nil {
+				t.Fatalf("CheckApproval: %v", err)
+			}
+			if decision != tt.want || callCount != 0 {
+				t.Fatalf("decision = %+v, want %+v, judge calls = %d", decision, tt.want, callCount)
+			}
+			replayedBody, err := io.ReadAll(req.Body)
+			req.Body.Close()
+			if err != nil || string(body) != payload || string(replayedBody) != payload {
+				t.Errorf("request body was not preserved for forwarding, read error = %v", err)
+			}
+		})
 	}
 }
 

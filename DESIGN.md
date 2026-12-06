@@ -159,7 +159,7 @@ React + TypeScript + Tailwind, served embedded in the Go binary.
 
 ### 7. Audit Logging
 
-Every request is logged to PostgreSQL (`audit_log` table). Each entry includes: timestamp, request ID, method, URL, operation type, decision, approved by, channel, response status, duration, full request headers/body, full response headers/body, LLM policy ID (if evaluated), LLM response ID (if evaluated).
+Every request is logged to PostgreSQL (`audit_log` table). Each entry includes: timestamp, request ID, method, URL, operation type, decision, approved by, channel, response status, duration, redacted request and response headers and body samples, LLM policy ID (if evaluated), LLM response ID (if evaluated).
 
 The `audit.output` config option may additionally write entries to stderr (default), stdout, or a file.
 
@@ -198,8 +198,9 @@ The LLM Judge enables automated evaluation of write requests against a policy pr
 
 | Mode | Behavior |
 |---|---|
-| `llm` (default) | Judge is invoked; its decision is applied directly |
+| `llm` (default) | Static rules take priority. The judge evaluates requests when no rule matches. |
 | `passthrough` | All requests are allowed through without evaluation |
+| `rules` | Uses the requesting user's static rules. Matching deny rules take priority, and requests without a matching allow rule are denied. Disable the judge, Jev, and alerting, and use deny fallback. |
 
 ### Error Handling
 
@@ -209,15 +210,9 @@ If the judge returns an error:
 
 The fallback mode is configurable per deployment (`deny` or `passthrough`).
 
-### No header or body redaction
+### Audit redaction
 
-The LLM judge receives the full HTTP request verbatim — headers and body are not sanitized or redacted. This is a deliberate design decision:
-
-- **CrabTrap is a MiTM proxy.** It terminates TLS and already sees all traffic in cleartext, including credentials. The audit log records full request metadata. Redacting content before LLM evaluation does not reduce the trust boundary — it is already inside it.
-- **Redaction cannot be done correctly.** APIs do not use consistent headers for authentication. Credentials appear in `Authorization`, `Cookie`, `X-Api-Key`, custom headers, query parameters, and request bodies. Any blocklist will be incomplete and give a false sense of security.
-- **Redaction degrades policy decisions.** The judge needs full context to make accurate allow/deny decisions. Stripping headers or body content makes the LLM blind to signals it may need.
-
-The appropriate controls are on the LLM provider side (data processing agreements, retention policies) and on access to the CrabTrap deployment itself (network isolation, admin authentication).
+The LLM judge evaluates request headers and body within the proxy's trust boundary. Audit entries mask credential headers, URL userinfo, the query values for `api_key`, `apikey`, `token`, `password`, and `secret`, and known secret patterns in text such as body samples and errors.
 
 ### Request body decompression
 

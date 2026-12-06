@@ -22,10 +22,10 @@ tls:
   # Generate CA certificate using: ./certs/generate.sh
 
 approval:
-  mode: llm             # llm | passthrough (passthrough records audit logs but skips approval blocking)
+  mode: llm             # llm | rules | passthrough
+  # rules uses static rules only and denies unmatched requests.
+  # passthrough records audit logs and allows every request.
   timeout: 30s          # 30 seconds - how long to wait for approval
-  cache_ttl: 300s       # 5 minutes - how long cached approvals are valid
-  cache_max_uses: 5     # Maximum times a cached approval can be used
 
 audit:
   output: stderr        # stderr (default), stdout, or file path

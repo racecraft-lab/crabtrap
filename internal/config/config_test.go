@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,6 +77,79 @@ database:
 	}
 }
 
+func TestLoadMissingFileFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.yaml")
+	cfg, err := Load(path)
+	if cfg != nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load of missing config returned config=%t, error=%v", cfg != nil, err)
+	}
+}
+
+func TestLoadEmptyFileFails(t *testing.T) {
+	for _, tt := range []struct {
+		name, content string
+	}{
+		{"empty", ""},
+		{"whitespace", " \t\n"},
+		{"comment only", "# gateway configuration\n"},
+		{"null", "null\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertLoadError(t, tt.content, "is empty")
+		})
+	}
+}
+
+func TestLoadMalformedYAMLFails(t *testing.T) {
+	for _, tt := range []struct {
+		name, content string
+	}{
+		{"first document", "approval: [\n"},
+		{"after valid document", "approval:\n  mode: passthrough\n---\nproxy: [\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertLoadError(t, tt.content, "failed to parse config file")
+		})
+	}
+}
+
+func TestLoadMultipleDocumentsFails(t *testing.T) {
+	assertLoadError(t, "approval:\n  mode: passthrough\n---\napproval:\n  mode: llm\n", "exactly one YAML document")
+}
+
+func TestLoadUnknownKeyFails(t *testing.T) {
+	for _, tt := range []struct {
+		name, content, field string
+	}{
+		{"top level", "aproval:\n  mode: passthrough\n", "aproval"},
+		{"nested", "approval:\n  mdoe: passthrough\n", "mdoe"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertLoadError(t, tt.content, "field "+tt.field+" not found")
+		})
+	}
+}
+
+func TestLoadExampleConfig(t *testing.T) {
+	const databaseURL = "postgres:///crabtrap"
+	t.Setenv("DATABASE_URL", databaseURL)
+	cfg, err := Load(filepath.Join("..", "..", "config", "gateway.yaml.example"))
+	if err != nil {
+		t.Fatalf("Load example config: %v", err)
+	}
+	if cfg.Database.URL != databaseURL {
+		t.Error("example config did not expand DATABASE_URL")
+	}
+}
+
+func assertLoadError(t *testing.T, content, want string) {
+	t.Helper()
+	cfg, err := loadTestConfig(t, content)
+	if cfg != nil || err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("Load returned config=%t, error=%v, want no config and error containing %q", cfg != nil, err, want)
+	}
+}
+
 func TestValidateLLMModeRequiresJudgeEnabled(t *testing.T) {
 	config := &Config{
 		Proxy: ProxyConfig{Port: 8080},
@@ -123,6 +198,36 @@ func TestValidatePassthroughMode(t *testing.T) {
 	if err := config.validate(); err != nil {
 		t.Fatalf("Unexpected validation error: %v", err)
 	}
+}
+
+const rulesModeYAML = "approval:\n  mode: rules\n"
+
+func TestValidateRulesMode(t *testing.T) {
+	for _, fallback := range []string{"", "deny"} {
+		cfg := mustLoadConfig(t, rulesModeYAML+"llm_judge:\n  fallback_mode: "+fallback+"\n")
+		if cfg.Approval.Mode != "rules" || cfg.LLMJudge.Enabled || cfg.LLMJudge.Jev.Enabled || cfg.Alerting.Enabled {
+			t.Fatal("rules mode must keep the judge, Jev and alerting disabled")
+		}
+		if cfg.LLMJudge.FallbackMode != "deny" {
+			t.Errorf("fallback mode = %q, want deny", cfg.LLMJudge.FallbackMode)
+		}
+	}
+}
+
+func TestValidateRulesModeRejectsJudge(t *testing.T) {
+	assertLoadError(t, rulesModeYAML+"llm_judge:\n  enabled: true\n", "llm_judge.enabled")
+}
+
+func TestValidateRulesModeRejectsJev(t *testing.T) {
+	assertLoadError(t, rulesModeYAML+"llm_judge:\n  jev:\n    enabled: true\n", "llm_judge.jev.enabled")
+}
+
+func TestValidateRulesModeRejectsAlerting(t *testing.T) {
+	assertLoadError(t, rulesModeYAML+"alerting:\n  enabled: true\n", "alerting.enabled")
+}
+
+func TestValidateRulesModeRejectsPassthroughFallback(t *testing.T) {
+	assertLoadError(t, rulesModeYAML+"llm_judge:\n  fallback_mode: passthrough\n", "llm_judge.fallback_mode")
 }
 
 func TestValidateApprovalModeRejectsUnknownValue(t *testing.T) {
@@ -353,6 +458,28 @@ llm_judge:
 	})
 }
 
+func TestAdminListenDefault(t *testing.T) {
+	cfg := mustLoadConfig(t, rulesModeYAML)
+	if cfg.Admin.Listen != ":8081" {
+		t.Errorf("admin.listen = %q, want :8081", cfg.Admin.Listen)
+	}
+}
+
+func TestAdminListenFromYAML(t *testing.T) {
+	listen := net.JoinHostPort(net.IPv6loopback.String(), "0")
+	cfg := mustLoadConfig(t, "admin:\n  listen: \""+listen+"\"\n")
+	if cfg.Admin.Listen != listen {
+		t.Errorf("admin.listen = %q, want %q", cfg.Admin.Listen, listen)
+	}
+}
+
+func TestAdminListenInvalid(t *testing.T) {
+	loopback := net.IPv6loopback.String()
+	for _, listen := range []string{loopback, net.JoinHostPort(loopback, "")} {
+		assertLoadError(t, "admin:\n  listen: \""+listen+"\"\n", "admin.listen")
+	}
+}
+
 func TestDefaultConfigIsValid(t *testing.T) {
 	config := Default()
 	if err := config.validate(); err != nil {
@@ -487,16 +614,21 @@ observability:
 // mustLoadConfig writes content to a tmp file, loads it, and fails the test on error.
 func mustLoadConfig(t *testing.T, content string) *Config {
 	t.Helper()
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.yaml")
+	cfg, err := loadTestConfig(t, content)
+	if err == nil {
+		return cfg
+	}
+	t.Fatalf("Load: %v", err)
+	return nil
+}
+
+func loadTestConfig(t *testing.T, content string) (*Config, error) {
+	t.Helper()
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
 		t.Fatalf("Failed to write test config: %v", err)
 	}
-	cfg, err := Load(configPath)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	return cfg
+	return Load(configPath)
 }
 
 func TestValidateApprovalModeRejectsManual(t *testing.T) {

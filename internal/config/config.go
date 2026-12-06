@@ -1,9 +1,9 @@
 package config
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
-	"log/slog"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -22,7 +22,8 @@ type DatabaseConfig struct {
 
 // AdminConfig contains settings for the admin web UI and API.
 type AdminConfig struct {
-	SecureCookie bool `yaml:"secure_cookie"` // set Secure flag on auth cookies (enable behind TLS proxy)
+	SecureCookie bool   `yaml:"secure_cookie"` // set Secure flag on auth cookies (enable behind TLS proxy)
+	Listen       string `yaml:"listen"`        // host:port, default ":8081"
 }
 
 // ObservabilityConfig groups optional observability features.
@@ -82,7 +83,7 @@ type TLSConfig struct {
 
 // ApprovalConfig contains approval flow settings
 type ApprovalConfig struct {
-	Mode    string        `yaml:"mode"` // "llm" | "passthrough" (default: "llm")
+	Mode    string        `yaml:"mode"` // "llm" | "passthrough" | "rules" (default: "llm")
 	Timeout time.Duration `yaml:"timeout"`
 }
 
@@ -148,31 +149,31 @@ type SlackConfig struct {
 	BotToken string `yaml:"bot_token"`
 }
 
-// Load reads and parses the configuration file. If the file does not exist,
-// it falls back to passthrough defaults so the gateway can start without a
-// config file (e.g. Docker quickstart).
+// Load reads a required YAML configuration file and rejects unknown keys.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			slog.Warn("config file not found, using defaults (passthrough mode)", "path", path)
-			cfg := &Config{
-				Approval: ApprovalConfig{Mode: "passthrough"},
-			}
-			cfg.LLMJudge.Enabled = false
-			cfg.Database.URL = "${DATABASE_URL}"
-			cfg.expandEnvVars()
-			cfg.applyDefaults()
-			if err := cfg.validate(); err != nil {
-				return nil, fmt.Errorf("invalid default configuration: %w", err)
-			}
-			return cfg, nil
-		}
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("config file %q is empty", path)
+	}
 
-	config := &Config{}
-	if err := yaml.Unmarshal(data, config); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	var config *Config
+	if err := decoder.Decode(&config); err != nil && err != io.EOF {
+		return nil, fmt.Errorf("failed to parse config file: %w", err)
+	}
+	if config == nil {
+		return nil, fmt.Errorf("config file %q is empty", path)
+	}
+	// Check the rest of the file so a valid first document cannot hide trailing YAML.
+	switch err := decoder.Decode(&yaml.Node{}); err {
+	case nil:
+		return nil, fmt.Errorf("config file %q must contain exactly one YAML document", path)
+	case io.EOF:
+	default:
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
 
@@ -205,6 +206,9 @@ func (c *Config) expandEnvVars() {
 func (c *Config) applyDefaults() {
 	if c.Proxy.Port == 0 {
 		c.Proxy.Port = 8080
+	}
+	if c.Admin.Listen == "" {
+		c.Admin.Listen = ":8081"
 	}
 	if c.Proxy.ReadTimeout == 0 {
 		c.Proxy.ReadTimeout = 600 * time.Second
@@ -340,8 +344,12 @@ func (c *Config) validate() error {
 	}
 	switch c.Approval.Mode {
 	case "llm", "passthrough":
+	case "rules":
+		if err := c.validateRulesMode(); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("approval.mode must be one of: llm, passthrough")
+		return fmt.Errorf("approval.mode must be one of: llm, passthrough, rules")
 	}
 
 	if c.Approval.Mode == "llm" && !c.LLMJudge.Enabled {
@@ -412,6 +420,12 @@ func (c *Config) validate() error {
 		return fmt.Errorf("rate_limit_burst must be non-negative (got %d)", c.Proxy.RateLimitBurst)
 	}
 
+	if listen := c.Admin.Listen; listen != "" {
+		if _, port, err := net.SplitHostPort(listen); err != nil || port == "" {
+			return fmt.Errorf("admin.listen %q is not a valid host:port", listen)
+		}
+	}
+
 	if c.Observability.Metrics.Enabled {
 		listen := c.Observability.Metrics.Listen
 		if listen == "" {
@@ -423,6 +437,21 @@ func (c *Config) validate() error {
 	}
 
 	return nil
+}
+
+func (c *Config) validateRulesMode() error {
+	switch {
+	case c.LLMJudge.Enabled:
+		return fmt.Errorf("approval.mode rules requires llm_judge.enabled to be false")
+	case c.LLMJudge.Jev.Enabled:
+		return fmt.Errorf("approval.mode rules requires llm_judge.jev.enabled to be false")
+	case c.Alerting.Enabled:
+		return fmt.Errorf("approval.mode rules requires alerting.enabled to be false")
+	case c.LLMJudge.FallbackMode != "" && c.LLMJudge.FallbackMode != "deny":
+		return fmt.Errorf("approval.mode rules requires llm_judge.fallback_mode to be deny")
+	default:
+		return nil
+	}
 }
 
 // Default returns a configuration with default values.

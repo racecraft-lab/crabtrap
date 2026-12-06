@@ -17,6 +17,7 @@ services:
       DATABASE_URL: postgres://crabtrap:secret@postgres:5432/crabtrap
     volumes:
       - certs:/app/certs
+      - ./config/gateway.yaml:/app/config/gateway.yaml:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -41,6 +42,14 @@ volumes:
 ```
 
 ## 2. Start CrabTrap
+
+Copy the example config before starting the gateway.
+
+```bash
+cp config/gateway.yaml.example config/gateway.yaml
+```
+
+For this connectivity check, set `approval.mode` to `passthrough` and `llm_judge.enabled` to `false` in the copy. Then start the gateway.
 
 ```bash
 docker compose up -d
@@ -122,32 +131,9 @@ curl -x http://${token}:@localhost:8080 --cacert ca.crt https://httpbin.org/get
 
 ## Configuration
 
-Without a config file, CrabTrap starts in **passthrough mode** — all requests are allowed and logged. To enable LLM-based policy enforcement, create a config file:
+CrabTrap requires a valid configuration file and exits with status 1 if the file is missing. The Compose file mounts `config/gateway.yaml` read-only at `/app/config/gateway.yaml`.
 
-```yaml
-# gateway.yaml
-approval:
-  mode: llm
-
-llm_judge:
-  enabled: true
-  provider: bedrock-anthropic
-  eval_model: us.anthropic.claude-3-5-haiku-20241022-v1:0
-  aws_region: us-west-2
-
-database:
-  url: postgres://crabtrap:secret@postgres:5432/crabtrap
-```
-
-Mount it in your compose file by adding to `crabtrap.volumes`:
-
-```yaml
-- ./gateway.yaml:/app/config/gateway.yaml
-```
-
-Then restart: `docker compose up -d`
-
-See [`config/gateway.yaml.example`](config/gateway.yaml.example) for the full reference.
+Passthrough allows and logs every request. To enable LLM-based policy enforcement, set `approval.mode` to `llm` and `llm_judge.enabled` to `true`, then configure your provider using [`config/gateway.yaml.example`](config/gateway.yaml.example). Apply the changes with `docker compose restart crabtrap`.
 
 ## Development Setup
 
@@ -156,6 +142,7 @@ To build from source (for contributing or customization):
 ```bash
 git clone https://github.com/brexhq/CrabTrap.git
 cd CrabTrap
+cp config/gateway.yaml.example config/gateway.yaml
 make setup    # generates CA certs + builds binary
 make dev      # starts PostgreSQL, backend, and frontend with hot-reload
 ```

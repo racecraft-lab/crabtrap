@@ -41,6 +41,16 @@ func TestTruncateBodyForAudit_ExactlyAtLimit(t *testing.T) {
 	}
 }
 
+func TestTruncateBodyForAuditRedactsAtBoundary(t *testing.T) {
+	// Only the first characters of this key would survive the 8 KB cut.
+	key := "s" + "k-proj-" + strings.Repeat("a", 24)
+	prefix := strings.Repeat("P", maxAuditBodySize-12) + " "
+	result := truncateBodyForAudit([]byte(prefix + key + " " + strings.Repeat("Z", 40)))
+	if !strings.HasPrefix(result, prefix+"[REDACTED]") || strings.Contains(result, key[:12]) {
+		t.Error("audit truncation exposed a secret prefix")
+	}
+}
+
 func TestTruncateBodyForAudit_OneBytePastLimit(t *testing.T) {
 	body := bytes.Repeat([]byte("B"), maxAuditBodySize+1)
 	result := truncateBodyForAudit(body)

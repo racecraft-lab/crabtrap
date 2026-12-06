@@ -488,7 +488,7 @@ func (b *responseAuditBody) finalize() {
 		b.mu.Unlock()
 
 		if readErr != nil {
-			slog.Error("failed to read streamed response body", "request_id", b.requestID, "error", readErr)
+			slog.Error("failed to read streamed response body", "request_id", b.requestID, "error", audit.RedactText(readErr.Error()))
 		}
 
 		loggableBody := responseBodyForAudit(sample, b.contentEncoding, truncated, incomplete, b.requestID)
@@ -520,7 +520,7 @@ func (b *responseAuditBody) logResponseDebug(loggableBody []byte, truncated, inc
 	importantHeaders := []string{"Content-Type", "Content-Length", "Content-Encoding", "Cache-Control"}
 	for _, key := range importantHeaders {
 		if value := b.responseHeaders.Get(key); value != "" {
-			slog.Debug("response header", "request_id", b.requestID, "key", key, "value", value)
+			slog.Debug("response header", "request_id", b.requestID, "key", key, "value", audit.RedactText(value))
 		}
 	}
 
@@ -530,27 +530,41 @@ func (b *responseAuditBody) logResponseDebug(loggableBody []byte, truncated, inc
 }
 
 func responseBodyForAudit(body []byte, contentEncoding string, truncated, incomplete bool, requestID string) []byte {
-	loggableBody := append([]byte(nil), body...)
+	encoding := strings.TrimSpace(contentEncoding)
 	decompressed := false
-	if strings.Contains(strings.ToLower(contentEncoding), "gzip") && len(loggableBody) > 0 {
-		if decoded, ok, decodedTruncated := decompressGzipResponsePrefix(loggableBody, requestID); ok {
-			loggableBody = decoded
+	switch strings.ToLower(encoding) {
+	case "", "identity":
+	case "gzip":
+		if len(body) > 0 {
+			decoded, ok, decodedTruncated := decompressGzipResponsePrefix(body, requestID)
+			if !ok {
+				return []byte("[body omitted: " + encoding + "]")
+			}
+			body = decoded
 			decompressed = true
 			truncated = truncated || decodedTruncated
 		}
+	default:
+		return []byte("[body omitted: " + audit.RedactText(encoding) + "]")
+	}
+	if len(body) > maxBufferedBodySize {
+		// Redact before the cut so a matched secret cannot leave a prefix.
+		body = []byte(audit.RedactText(string(body)))
+		body = body[:min(len(body), maxBufferedBodySize)]
+		truncated = true
 	}
 
 	switch {
 	case truncated && decompressed:
-		return appendAuditMarker(loggableBody, "[decompressed response body truncated for logging]")
+		return appendAuditMarker(body, "[decompressed response body truncated for logging]")
 	case truncated:
-		return appendAuditMarker(loggableBody, "[response body truncated for logging]")
+		return appendAuditMarker(body, "[response body truncated for logging]")
 	case incomplete && decompressed:
-		return appendAuditMarker(loggableBody, "[decompressed response body incomplete while streaming to client]")
+		return appendAuditMarker(body, "[decompressed response body incomplete while streaming to client]")
 	case incomplete:
-		return appendAuditMarker(loggableBody, "[response body incomplete while streaming to client]")
+		return appendAuditMarker(body, "[response body incomplete while streaming to client]")
 	default:
-		return loggableBody
+		return body
 	}
 }
 
@@ -570,7 +584,7 @@ func decompressGzipResponsePrefix(body []byte, requestID string) ([]byte, bool, 
 		return body, false, false
 	}
 	if len(decompressed) > maxBufferedBodySize {
-		return decompressed[:maxBufferedBodySize], true, true
+		return decompressed, true, true
 	}
 	return decompressed, true, false
 }
@@ -846,7 +860,7 @@ func (h *Handler) serveTLS(tlsConn *tls.Conn, tunnelID string, auth proxyAuth, c
 		requestID := generateRequestID()
 		startTime := time.Now()
 
-		slog.Debug("processing request in tunnel", "request_id", requestID, "tunnel_id", tunnelID, "method", req.Method, "url", req.URL.String())
+		slog.Debug("processing request in tunnel", "request_id", requestID, "tunnel_id", tunnelID, "method", req.Method, "url", audit.RedactText(req.URL.String()))
 
 		// Fix request URL (ReadRequest doesn't set scheme/host)
 		req.URL.Scheme = "https"
@@ -1057,7 +1071,7 @@ func (h *Handler) processUpgradeApproval(r *http.Request, requestID string, star
 		requestBody, readErr = io.ReadAll(lr)
 		requestBodyTruncated = lr.N == 0
 		if readErr != nil {
-			slog.Error("failed to read request body", "request_id", requestID, "error", readErr)
+			slog.Error("failed to read request body", "request_id", requestID, "error", audit.RedactText(readErr.Error()))
 		}
 		if requestBodyTruncated {
 			// Body exceeds cap: reconstruct full streaming body so upstream
@@ -1068,27 +1082,7 @@ func (h *Handler) processUpgradeApproval(r *http.Request, requestID string, star
 		}
 	}
 
-	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-		slog.Debug("request", "request_id", requestID, "method", r.Method, "url", r.URL.String())
-
-		for key, values := range originalHeaders {
-			if isSensitiveHeader(key) {
-				slog.Debug("request header", "request_id", requestID, "key", key, "value", "[REDACTED]")
-				continue
-			}
-			for _, value := range values {
-				displayValue := value
-				if len(value) > 80 {
-					displayValue = value[:77] + "..."
-				}
-				slog.Debug("request header", "request_id", requestID, "key", key, "value", displayValue)
-			}
-		}
-
-		if len(requestBody) > 0 {
-			slog.Debug("request body", "request_id", requestID, "body", h.formatBody(requestBody, requestID))
-		}
-	}
+	h.logRequestDebug(r, originalHeaders, requestBody, requestID)
 
 	// Check approval.
 	slog.Debug("checking approval requirements", "request_id", requestID)
@@ -1133,7 +1127,7 @@ func (h *Handler) processUpgradeApproval(r *http.Request, requestID string, star
 		return approvalResult{decision: decision, userID: gatewayUserID, llmResponseID: llmResponseID, approved: true}
 
 	case types.DecisionDeny:
-		slog.Debug("request denied", "request_id", requestID, "reason", decision.Reason)
+		slog.Debug("request denied", "request_id", requestID, "reason", audit.RedactText(decision.Reason))
 		headers := make(http.Header)
 		headers.Set("Connection", "close")
 		e := newEntry(requestID, r, originalHeaders, startTime, gatewayUserID)
@@ -1267,7 +1261,7 @@ func closeWrite(c net.Conn) {
 // handleWebSocketUpgrade handles an approved WebSocket upgrade by dialing
 // upstream, forwarding the upgrade handshake, and relaying bytes bidirectionally.
 func (h *Handler) handleWebSocketUpgrade(clientConn net.Conn, clientBuf io.Reader, r *http.Request, requestID string, startTime time.Time, userID string, decision types.ApprovalDecision, llmResponseID string, ctx context.Context) {
-	slog.Debug("WebSocket upgrade", "request_id", requestID, "url", r.URL.String())
+	slog.Debug("WebSocket upgrade", "request_id", requestID, "url", audit.RedactText(r.URL.String()))
 
 	// Dial upstream.
 	var upstreamConn net.Conn
@@ -1458,7 +1452,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 		requestBody, err = io.ReadAll(lr)
 		requestBodyTruncated = lr.N == 0
 		if err != nil {
-			slog.Error("failed to read request body", "request_id", requestID, "error", err)
+			slog.Error("failed to read request body", "request_id", requestID, "error", audit.RedactText(err.Error()))
 		}
 		if requestBodyTruncated {
 			// Reconstruct full streaming body: buffered prefix + remaining tail
@@ -1509,27 +1503,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 	originalHeaders := r.Header.Clone()
 	originalRequestBody := requestBody
 
-	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-		slog.Debug("request", "request_id", requestID, "method", r.Method, "url", r.URL.String())
-
-		for key, values := range originalHeaders {
-			if isSensitiveHeader(key) {
-				slog.Debug("request header", "request_id", requestID, "key", key, "value", "[REDACTED]")
-				continue
-			}
-			for _, value := range values {
-				displayValue := value
-				if len(value) > 80 {
-					displayValue = value[:77] + "..."
-				}
-				slog.Debug("request header", "request_id", requestID, "key", key, "value", displayValue)
-			}
-		}
-
-		if len(originalRequestBody) > 0 {
-			slog.Debug("request body", "request_id", requestID, "body", h.formatBody(originalRequestBody, requestID))
-		}
-	}
+	h.logRequestDebug(r, originalHeaders, originalRequestBody, requestID)
 
 	requestUserID := gatewayUserID
 
@@ -1586,7 +1560,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 			slog.Debug("request approved", "request_id", requestID)
 		}
 	case types.DecisionDeny:
-		slog.Debug("request denied", "request_id", requestID, "reason", decision.Reason)
+		slog.Debug("request denied", "request_id", requestID, "reason", audit.RedactText(decision.Reason))
 		headers := make(http.Header)
 		headers.Set("Connection", "close") // Close connection after denied request
 		e := newEntry(requestID, r, originalHeaders, startTime, requestUserID)
@@ -1651,7 +1625,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 	}
 	proxyReq, err := http.NewRequestWithContext(ctx, r.Method, r.URL.String(), proxyBody)
 	if err != nil {
-		slog.Error("failed to create proxy request", "request_id", requestID, "error", err)
+		slog.Error("failed to create proxy request", "request_id", requestID, "error", audit.RedactText(err.Error()))
 		e := newEntry(requestID, r, originalHeaders, startTime, requestUserID)
 		e.Decision = "ERROR"
 		e.ResponseStatus = 500
@@ -1679,7 +1653,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 	// Forward request
 	resp, err := h.client.Do(proxyReq)
 	if err != nil {
-		slog.Error("failed to forward request", "request_id", requestID, "error", err)
+		slog.Error("failed to forward request", "request_id", requestID, "error", audit.RedactText(err.Error()))
 		e := newEntry(requestID, r, originalHeaders, startTime, requestUserID)
 		e.Decision = "approved"
 		e.CacheHit = decision.ApprovedBy == "cache"
@@ -1693,6 +1667,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 	}
 
 	auditResponseHeaders := resp.Header.Clone()
+	contentEncoding := strings.Join(resp.Header.Values("Content-Encoding"), ", ")
 	if shouldStreamResponse(resp) {
 		e := newEntry(requestID, r, originalHeaders, startTime, requestUserID)
 		e.Decision = "approved"
@@ -1709,7 +1684,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 			requestID,
 			resp.StatusCode,
 			streamHeaders,
-			resp.Header.Get("Content-Encoding"),
+			contentEncoding,
 			startTime,
 			func(responseBody, errText string, durationMs int64) {
 				h.updateResponseAudit(requestID, resp.StatusCode, streamHeaders, responseBody, errText, durationMs)
@@ -1724,7 +1699,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 	responseBody, err := io.ReadAll(respLR)
 	if err != nil {
 		resp.Body.Close()
-		slog.Error("failed to read response body", "request_id", requestID, "error", err)
+		slog.Error("failed to read response body", "request_id", requestID, "error", audit.RedactText(err.Error()))
 		e := newEntry(requestID, r, originalHeaders, startTime, requestUserID)
 		e.Decision = "approved"
 		e.CacheHit = decision.ApprovedBy == "cache"
@@ -1743,7 +1718,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 			Reader: io.MultiReader(bytes.NewReader(responseBody), respLR.R),
 			closer: resp.Body,
 		}
-		truncatedBody := appendAuditMarker(responseBody, "[response body truncated for logging]")
+		truncatedBody := responseBodyForAudit(responseBody, contentEncoding, true, false, requestID)
 		slog.Debug("response body exceeds buffer size, streaming without full buffering", "request_id", requestID, "max_bytes", maxBufferedBodySize)
 		e := newEntry(requestID, r, originalHeaders, startTime, requestUserID)
 		e.Decision = "approved"
@@ -1759,17 +1734,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 	}
 	resp.Body.Close()
 
-	// Decompress response body if needed for logging.
-	loggableBody := responseBody
-	contentEncoding := resp.Header.Get("Content-Encoding")
-	if strings.Contains(strings.ToLower(contentEncoding), "gzip") {
-		if decoded, ok, decodedTruncated := decompressGzipResponsePrefix(responseBody, requestID); ok {
-			loggableBody = decoded
-			if decodedTruncated {
-				loggableBody = appendAuditMarker(loggableBody, "[decompressed response body truncated for logging]")
-			}
-		}
-	}
+	loggableBody := responseBodyForAudit(responseBody, contentEncoding, false, false, requestID)
 
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
 		slog.Debug("response", "request_id", requestID, "status", resp.StatusCode)
@@ -1777,7 +1742,7 @@ func (h *Handler) processRequest(r *http.Request, requestID string, startTime ti
 		importantHeaders := []string{"Content-Type", "Content-Length", "Content-Encoding", "Cache-Control"}
 		for _, key := range importantHeaders {
 			if value := resp.Header.Get(key); value != "" {
-				slog.Debug("response header", "request_id", requestID, "key", key, "value", value)
+				slog.Debug("response header", "request_id", requestID, "key", key, "value", audit.RedactText(value))
 			}
 		}
 
@@ -1848,6 +1813,7 @@ func applyDecision(e *types.AuditEntry, d types.ApprovalDecision, llmResponseID,
 
 // logEntry dispatches a fully-built audit entry to the DB reader, SSE, and audit file.
 func (h *Handler) logEntry(entry types.AuditEntry) {
+	audit.RedactEntry(&entry)
 	if h.auditReader != nil {
 		h.auditReader.Add(entry)
 	}
@@ -1859,8 +1825,11 @@ func (h *Handler) updateResponseAudit(requestID string, responseStatus int, resp
 		slog.Warn("streamed response audit update skipped because audit reader is not configured", "request_id", requestID)
 		return
 	}
+	responseHeaders = audit.RedactHeaders(responseHeaders)
+	responseBody = audit.RedactText(responseBody)
+	errText = audit.RedactText(errText)
 	if err := h.auditReader.UpdateResponse(requestID, responseStatus, responseHeaders, responseBody, errText, durationMs); err != nil {
-		slog.Error("failed to update streamed response audit", "request_id", requestID, "error", err)
+		slog.Error("failed to update streamed response audit", "request_id", requestID, "error", audit.RedactText(err.Error()))
 	}
 }
 
@@ -2107,31 +2076,34 @@ func generateRequestID() string {
 // truncation point is adjusted backwards to avoid splitting a multi-byte
 // UTF-8 character.
 func truncateBodyForAudit(body []byte) string {
-	if len(body) <= maxAuditBodySize {
-		return string(body)
+	redactedBody := audit.RedactText(string(body))
+	if len(redactedBody) <= maxAuditBodySize {
+		return redactedBody
 	}
 	// Find a clean UTF-8 boundary at or before maxAuditBodySize.
 	truncLen := maxAuditBodySize
-	for truncLen > 0 && !utf8.RuneStart(body[truncLen]) {
+	for truncLen > 0 && !utf8.RuneStart(redactedBody[truncLen]) {
 		truncLen--
 	}
-	return string(body[:truncLen]) + fmt.Sprintf("\n[truncated: %d bytes total, showing first %d]", len(body), truncLen)
+	return redactedBody[:truncLen] + fmt.Sprintf("\n[truncated: %d bytes total, showing first %d]", len(body), truncLen)
 }
 
-// sensitiveHeaders is the set of header names whose values must be redacted
-// in debug log output to avoid leaking secrets (tokens, cookies, etc.).
-var sensitiveHeaders = map[string]bool{
-	"Authorization":       true,
-	"Cookie":              true,
-	"Set-Cookie":          true,
-	"Proxy-Authorization": true,
-	"X-Api-Key":           true,
-	"X-Auth-Token":        true,
-}
-
-// isSensitiveHeader reports whether the given header key should be redacted in logs.
-func isSensitiveHeader(key string) bool {
-	return sensitiveHeaders[http.CanonicalHeaderKey(key)]
+func (h *Handler) logRequestDebug(r *http.Request, headers http.Header, body []byte, requestID string) {
+	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	slog.Debug("request", "request_id", requestID, "method", r.Method, "url", audit.RedactText(r.URL.String()))
+	for key, values := range audit.RedactHeaders(headers) {
+		for _, value := range values {
+			if len(value) > 80 {
+				value = value[:77] + "..."
+			}
+			slog.Debug("request header", "request_id", requestID, "key", key, "value", value)
+		}
+	}
+	if len(body) > 0 {
+		slog.Debug("request body", "request_id", requestID, "body", h.formatBody(body, requestID))
+	}
 }
 
 // formatBody formats a body for logging (pretty-prints JSON if possible)
@@ -2142,13 +2114,13 @@ func (h *Handler) formatBody(body []byte, requestID string) string {
 		// It's valid JSON, pretty print it
 		prettyJSON, err := json.MarshalIndent(jsonData, "["+requestID+"] ", "  ")
 		if err == nil {
-			return "\n[" + requestID + "] " + string(prettyJSON)
+			return "\n[" + requestID + "] " + audit.RedactText(string(prettyJSON))
 		}
 	}
 
 	// Not JSON or failed to pretty-print, return as-is
 	// Truncate if too long
-	bodyStr := string(body)
+	bodyStr := audit.RedactText(string(body))
 	if len(bodyStr) > 1000 {
 		return bodyStr[:1000] + "... (truncated)"
 	}

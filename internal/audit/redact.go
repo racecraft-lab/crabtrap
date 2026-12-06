@@ -1,0 +1,108 @@
+package audit
+
+import (
+	"net/http"
+	"regexp"
+	"strings"
+
+	"github.com/brexhq/CrabTrap/pkg/types"
+)
+
+const redacted = "[REDACTED]"
+
+var credentialHeaders = map[string]bool{
+	"authorization":       true,
+	"proxy-authorization": true,
+	"cookie":              true,
+	"set-cookie":          true,
+	"x-api-key":           true,
+	"x-auth-token":        true,
+	"api-key":             true,
+}
+
+var credentialHeaderFragments = [...]string{"token", "secret", "api-key", "apikey", "password"}
+
+type secretPattern struct {
+	expression  *regexp.Regexp
+	replacement string
+	markers     []string
+	foldCase    bool
+}
+
+var tokenFieldMarkers = []string{"refresh_token", "access_token", "client_secret"}
+
+// Match named fields before standalone secrets so the complete value is
+// removed even when it contains another pinned pattern.
+var secretPatterns = [...]secretPattern{
+	{regexp.MustCompile(`"(refresh_token|access_token|client_secret)"(\s*:\s*)"(?:[^"\\]|\\.)*"`), `"${1}"${2}"` + redacted + `"`, tokenFieldMarkers, false},
+	{regexp.MustCompile(`\b(refresh_token|access_token|client_secret)=[^&\s"]+`), "${1}=" + redacted, tokenFieldMarkers, false},
+	{regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*`), redacted, []string{"bearer"}, true},
+	{regexp.MustCompile(`\bxox[abposr]-[A-Za-z0-9-]{10,}`), redacted, []string{"xox"}, false},
+	{regexp.MustCompile(`\bxapp-\d-[A-Za-z0-9-]{10,}`), redacted, []string{"xapp-"}, false},
+	{regexp.MustCompile(`\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}`), redacted, []string{"sk-"}, false},
+	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), redacted, []string{"eyJ"}, false},
+}
+
+// mayMatch skips a regex search when its required literal is absent.
+func (pattern secretPattern) mayMatch(text string) bool {
+	if pattern.foldCase {
+		text = strings.ToLower(text)
+	}
+	for _, marker := range pattern.markers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsCredentialHeader reports whether audit output should mask all values of a header.
+func IsCredentialHeader(name string) bool {
+	name = strings.ToLower(name)
+	if credentialHeaders[name] {
+		return true
+	}
+	for _, fragment := range credentialHeaderFragments {
+		if strings.Contains(name, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactHeaders copies the headers and masks credentials and pinned secret patterns.
+func RedactHeaders(headers http.Header) http.Header {
+	clean := headers.Clone()
+	for name, values := range clean {
+		isCredential := IsCredentialHeader(name)
+		for i, value := range values {
+			if isCredential {
+				values[i] = redacted
+			} else {
+				values[i] = RedactText(value)
+			}
+		}
+	}
+	return clean
+}
+
+// RedactText masks pinned secret patterns while retaining token field names.
+func RedactText(text string) string {
+	for _, pattern := range secretPatterns {
+		if pattern.mayMatch(text) && pattern.expression.MatchString(text) {
+			text = pattern.expression.ReplaceAllString(text, pattern.replacement)
+		}
+	}
+	return text
+}
+
+// RedactEntry sanitizes an audit copy before it is persisted or broadcast.
+func RedactEntry(entry *types.AuditEntry) {
+	entry.RequestHeaders = RedactHeaders(entry.RequestHeaders)
+	entry.ResponseHeaders = RedactHeaders(entry.ResponseHeaders)
+	entry.RequestBody = RedactText(entry.RequestBody)
+	entry.ResponseBody = RedactText(entry.ResponseBody)
+	entry.URL = RedactText(entry.URL)
+	entry.Error = RedactText(entry.Error)
+	entry.LLMReason = RedactText(entry.LLMReason)
+}

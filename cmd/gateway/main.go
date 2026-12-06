@@ -233,6 +233,10 @@ func main() {
 		}
 	}
 
+	if cfg.Approval.Mode == "rules" {
+		slog.Info("rules-only mode: no judge, alert, eval or policy-agent model built")
+	}
+
 	// serverCtx is cancelled when the server starts shutting down, allowing
 	// background goroutines (e.g. eval runs) to exit cleanly.
 	serverCtx, serverCancel := context.WithCancel(ctx)

@@ -89,12 +89,14 @@ The gateway exits if the configuration file is missing, empty, invalid YAML, or 
 |---|---|
 | `proxy` | Port (default 8080), timeouts, rate limits, SSRF CIDR allowlist |
 | `tls` | CA cert/key paths, certificate cache size (default 10,000) |
-| `approval` | Mode: `llm` or `passthrough`, timeout (default 30s) |
+| `approval` | Mode (`llm`, `passthrough`, or `rules`), timeout (default 30s) |
 | `llm_judge` | Provider, model IDs, fallback mode (`deny`/`passthrough`), circuit breaker |
 | `database` | PostgreSQL connection URL (supports `${DATABASE_URL}` expansion) |
 | `audit` | Output destination: `stderr` (default), `stdout`, or a file path |
 | `alerting` | Enable denial notifications, cooldown duration |
 | `log_level` | `debug`, `info` (default), `warn`, `error` |
+
+In `rules` mode, CrabTrap checks the requesting user's static policy rules and denies requests without a matching allow rule. Matching deny rules take priority. Keep `llm_judge.enabled`, `llm_judge.jev.enabled`, and `alerting.enabled` disabled, and use `llm_judge.fallback_mode: deny`.
 
 See [`config/gateway.yaml.example`](config/gateway.yaml.example) for the full reference with inline comments.
 

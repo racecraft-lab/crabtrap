@@ -240,6 +240,46 @@ func (e *llmTestEnv) doWithoutCreds(t *testing.T, method, targetURL string) *htt
 // Tests
 // --------------------------------------------------------------------------
 
+func TestRulesModeIntegration(t *testing.T) {
+	env := newLLMTestEnv(t, "deny")
+	env.mgr.SetJudge(nil, "rules", "deny")
+
+	const allowedPath = "/rules-allow"
+	policyID := seedLLMPolicyWithRules(t, "rules-only-policy", "", []types.StaticRule{
+		{URLPattern: env.backend.URL + allowedPath, MatchType: "exact", Action: "allow"},
+	})
+	ctx := context.Background()
+	if _, err := testPool.Exec(ctx, "UPDATE users SET llm_policy_id = $1 WHERE id = $2", policyID, llmUserID); err != nil {
+		t.Fatalf("assign static policy: %v", err)
+	}
+
+	countResponses := func() int {
+		t.Helper()
+		var count int
+		if err := testPool.QueryRow(ctx, "SELECT COUNT(*) FROM llm_responses").Scan(&count); err != nil {
+			t.Fatalf("count llm_responses: %v", err)
+		}
+		return count
+	}
+	before := countResponses()
+	for _, tt := range []struct {
+		path string
+		want int
+	}{
+		{allowedPath, http.StatusOK},
+		{"/rules-unmatched", http.StatusForbidden},
+	} {
+		resp := env.do(t, http.MethodGet, env.backend.URL+tt.path, "")
+		resp.Body.Close()
+		if resp.StatusCode != tt.want {
+			t.Errorf("GET %s returned %d, want %d", tt.path, resp.StatusCode, tt.want)
+		}
+	}
+	if after := countResponses(); after != before {
+		t.Errorf("rules mode changed llm_responses count from %d to %d", before, after)
+	}
+}
+
 // TestLLMIntegration_Allow verifies that a judge ALLOW decision forwards the
 // request to the backend and returns a 200.
 func TestLLMIntegration_Allow(t *testing.T) {

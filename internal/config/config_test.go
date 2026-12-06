@@ -199,6 +199,36 @@ func TestValidatePassthroughMode(t *testing.T) {
 	}
 }
 
+const rulesModeYAML = "approval:\n  mode: rules\n"
+
+func TestValidateRulesMode(t *testing.T) {
+	for _, fallback := range []string{"", "deny"} {
+		cfg := mustLoadConfig(t, rulesModeYAML+"llm_judge:\n  fallback_mode: "+fallback+"\n")
+		if cfg.Approval.Mode != "rules" || cfg.LLMJudge.Enabled || cfg.LLMJudge.Jev.Enabled || cfg.Alerting.Enabled {
+			t.Fatal("rules mode must keep the judge, Jev and alerting disabled")
+		}
+		if cfg.LLMJudge.FallbackMode != "deny" {
+			t.Errorf("fallback mode = %q, want deny", cfg.LLMJudge.FallbackMode)
+		}
+	}
+}
+
+func TestValidateRulesModeRejectsJudge(t *testing.T) {
+	assertLoadError(t, rulesModeYAML+"llm_judge:\n  enabled: true\n", "llm_judge.enabled")
+}
+
+func TestValidateRulesModeRejectsJev(t *testing.T) {
+	assertLoadError(t, rulesModeYAML+"llm_judge:\n  jev:\n    enabled: true\n", "llm_judge.jev.enabled")
+}
+
+func TestValidateRulesModeRejectsAlerting(t *testing.T) {
+	assertLoadError(t, rulesModeYAML+"alerting:\n  enabled: true\n", "alerting.enabled")
+}
+
+func TestValidateRulesModeRejectsPassthroughFallback(t *testing.T) {
+	assertLoadError(t, rulesModeYAML+"llm_judge:\n  fallback_mode: passthrough\n", "llm_judge.fallback_mode")
+}
+
 func TestValidateApprovalModeRejectsUnknownValue(t *testing.T) {
 	config := &Config{
 		Proxy: ProxyConfig{Port: 8080},

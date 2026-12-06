@@ -82,7 +82,7 @@ type TLSConfig struct {
 
 // ApprovalConfig contains approval flow settings
 type ApprovalConfig struct {
-	Mode    string        `yaml:"mode"` // "llm" | "passthrough" (default: "llm")
+	Mode    string        `yaml:"mode"` // "llm" | "passthrough" | "rules" (default: "llm")
 	Timeout time.Duration `yaml:"timeout"`
 }
 
@@ -340,8 +340,12 @@ func (c *Config) validate() error {
 	}
 	switch c.Approval.Mode {
 	case "llm", "passthrough":
+	case "rules":
+		if err := c.validateRulesMode(); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("approval.mode must be one of: llm, passthrough")
+		return fmt.Errorf("approval.mode must be one of: llm, passthrough, rules")
 	}
 
 	if c.Approval.Mode == "llm" && !c.LLMJudge.Enabled {
@@ -423,6 +427,21 @@ func (c *Config) validate() error {
 	}
 
 	return nil
+}
+
+func (c *Config) validateRulesMode() error {
+	switch {
+	case c.LLMJudge.Enabled:
+		return fmt.Errorf("approval.mode rules requires llm_judge.enabled to be false")
+	case c.LLMJudge.Jev.Enabled:
+		return fmt.Errorf("approval.mode rules requires llm_judge.jev.enabled to be false")
+	case c.Alerting.Enabled:
+		return fmt.Errorf("approval.mode rules requires alerting.enabled to be false")
+	case c.LLMJudge.FallbackMode != "" && c.LLMJudge.FallbackMode != "deny":
+		return fmt.Errorf("approval.mode rules requires llm_judge.fallback_mode to be deny")
+	default:
+		return nil
+	}
 }
 
 // Default returns a configuration with default values.

@@ -34,7 +34,10 @@ var tokenFieldMarkers = []string{"refresh_token", "access_token", "client_secret
 // Match named fields before standalone secrets so the complete value is
 // removed even when it contains another pinned pattern.
 var secretPatterns = [...]secretPattern{
-	{regexp.MustCompile(`"(refresh_token|access_token|client_secret)"(\s*:\s*)"(?:[^"\\]|\\.)*"`), `"${1}"${2}"` + redacted + `"`, tokenFieldMarkers, false},
+	// A value escape starts with one backslash in plain JSON and two in nested JSON.
+	{regexp.MustCompile(`(\\?"(?:refresh_token|access_token|client_secret)\\?"\s*:\s*)` +
+		`(?:(?P<plain>")(?:[^"\\]|\\.)*"|(?P<nested>\\")(?:[^"\\]|\\\\(?:[^"\\]|\\"|\\\\))*\\")`),
+		`${1}${plain}${nested}` + redacted + `${plain}${nested}`, tokenFieldMarkers, false},
 	{regexp.MustCompile(`\b(refresh_token|access_token|client_secret)=[^&\s"]+`), "${1}=" + redacted, tokenFieldMarkers, false},
 	{regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*`), redacted, []string{"bearer"}, true},
 	{regexp.MustCompile(`\bxox[abposr]-[A-Za-z0-9-]{10,}`), redacted, []string{"xox"}, false},

@@ -25,6 +25,8 @@ func TestRedactText(t *testing.T) {
 		{"refresh field", `"refresh_token" : "` + secret + `"`, `"refresh_token" : "[REDACTED]"`},
 		{"access field", `"access_token":"` + secret + `"`, `"access_token":"[REDACTED]"`},
 		{"escaped client secret", `"client_secret":"first\"` + secret + `\\last"`, `"client_secret":"[REDACTED]"`},
+		{"nested access field", `{"data":"{\"access_token\":\"fixture\",\"keep\":true}"}`, `{"data":"{\"access_token\":\"[REDACTED]\",\"keep\":true}"}`},
+		{"nested field with escaped value", `{"data":"{\"client_secret\":\"first\\\"middle\\\\last\\n\",\"refresh_token\":\"fixture\"}"}`, `{"data":"{\"client_secret\":\"[REDACTED]\",\"refresh_token\":\"[REDACTED]\"}"}`},
 		{"refresh param", "refresh_token=" + secret + "&other=yes", "refresh_token=[REDACTED]&other=yes"},
 		{"access param", "access_token=" + secret + "&other=yes", "access_token=[REDACTED]&other=yes"},
 		{"client secret param", "client_secret=" + secret + "&other=yes", "client_secret=[REDACTED]&other=yes"},

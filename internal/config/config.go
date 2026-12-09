@@ -72,6 +72,16 @@ type ProxyConfig struct {
 	InsecureSkipVerifyHosts    []string      `yaml:"insecure_skip_verify_hosts"`    // per-host TLS skip: when non-empty, only these hostnames skip verification
 	RateLimitPerIP             *int          `yaml:"rate_limit_per_ip"`             // requests/sec per source IP (default 50; explicit 0 disables)
 	RateLimitBurst             int           `yaml:"rate_limit_burst"`              // token bucket burst size per IP; default 100 when rate limiting is enabled
+
+	OpaqueConnectRules []OpaqueConnectRule `yaml:"opaque_connect_rules"`
+}
+
+// OpaqueConnectRule permits one authenticated principal to tunnel TLS to one authority.
+type OpaqueConnectRule struct {
+	Host     string `yaml:"host"`
+	Port     int    `yaml:"port"`
+	UserID   string `yaml:"user_id"`
+	Category string `yaml:"category"`
 }
 
 // TLSConfig contains TLS/certificate settings
@@ -326,6 +336,9 @@ func (c *Config) applyDefaults() {
 func (c *Config) validate() error {
 	if c.Proxy.Port < 1 || c.Proxy.Port > 65535 {
 		return fmt.Errorf("invalid proxy port: %d", c.Proxy.Port)
+	}
+	if err := c.Proxy.validateOpaqueConnectRules(); err != nil {
+		return err
 	}
 	if c.TLS.CACertPath == "" {
 		return fmt.Errorf("ca_cert_path is required")

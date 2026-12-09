@@ -66,6 +66,7 @@ func NewServer(cfg *config.Config, userResolver admin.UserResolver, approvalMana
 func (s *Server) Start() error {
 	// Create handler
 	handler := NewHandler(s.tlsManager, s.approvalManager, s.auditLogger, s.auditReader, s.userResolver, s.config.Proxy.InsecureSkipUpstreamVerify)
+	handler.opaqueConnectRules = s.config.Proxy.OpaqueConnectRules
 
 	// Configure per-host TLS verification skip when insecure_skip_verify_hosts
 	// is non-empty; this scopes the skip to listed hosts only.

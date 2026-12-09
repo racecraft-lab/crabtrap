@@ -1,6 +1,18 @@
 log_level: info  # debug | info | warn | error
 
 proxy:
+  # Optional. An absent list permits no opaque tunnels. These rules apply in
+  # every approval mode and require a matching authenticated gateway user.
+  # Each reserved host needs an explicit port and matching TLS server name.
+  # The client verifies the upstream certificate. Private DNS answers are
+  # rejected even if the inspecting proxy has a private CIDR exemption.
+  # Only category and connection result are logged. HTTP paths and methods
+  # inside a tunnel cannot be filtered, including on shared upstream servers.
+  # opaque_connect_rules:
+  #   - host: example.com
+  #     port: 443
+  #     user_id: example-gateway
+  #     category: external-service
   port: 8080
   read_timeout: 600s    # 10 minutes for long-polling
   write_timeout: 600s

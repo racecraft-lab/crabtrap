@@ -27,6 +27,7 @@ import (
 	"github.com/brexhq/CrabTrap/internal/admin"
 	"github.com/brexhq/CrabTrap/internal/approval"
 	"github.com/brexhq/CrabTrap/internal/audit"
+	"github.com/brexhq/CrabTrap/internal/config"
 	"github.com/brexhq/CrabTrap/pkg/types"
 )
 
@@ -253,7 +254,8 @@ type Handler struct {
 
 	// rateLimiter performs per-source-IP rate limiting at the ServeHTTP entry
 	// point. Nil when rate limiting is disabled (rate_limit_per_ip is 0).
-	rateLimiter *ipRateLimiter
+	rateLimiter        *ipRateLimiter
+	opaqueConnectRules []config.OpaqueConnectRule
 }
 
 // NewHandler creates a new proxy handler.
@@ -707,6 +709,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // handleConnect handles HTTPS CONNECT tunneling
 func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request, requestID string, startTime time.Time) {
+	if h.handleOpaqueConnect(w, r, requestID) {
+		return
+	}
+
 	// Extract proxy auth from CONNECT request (authenticated once for the whole tunnel).
 	tunnelAuth, authErr := extractProxyAuth(r.Header.Get("Proxy-Authorization"))
 	if authErr != nil {

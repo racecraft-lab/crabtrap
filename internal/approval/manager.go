@@ -640,7 +640,7 @@ func normalizeTail(s string, isGlobPattern bool) string {
 			}
 		}
 		switch {
-		case c >= 0x80 || (c == '*' && !isGlobPattern):
+		case c >= 0x80 || c == '%' || (c == '*' && !isGlobPattern): // a stray "%" means "%25"
 			sb.WriteRune(opaque(c))
 			continue
 		case c == '#':

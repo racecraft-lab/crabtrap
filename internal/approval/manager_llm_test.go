@@ -1236,6 +1236,13 @@ func TestStaticRuleMatcherSecurity(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "exact allow reads a stray percent sign as its escape",
+			method: "GET",
+			rawURL: "https://api.example.test/labels/100%25",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/labels/100%", MatchType: "exact", Action: "allow"},
+			want:   true,
+		},
+		{
 			name:   "deny method keeps the original upper-case comparison",
 			method: "I",
 			rawURL: "https://api.example.test/v1",

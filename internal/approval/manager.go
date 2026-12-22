@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -346,7 +347,8 @@ func staticMethodMatches(ruleMethods []string, reqMethod string, isDeny bool) bo
 	}
 	for _, m := range ruleMethods {
 		if isDeny {
-			if strings.EqualFold(m, reqMethod) {
+			// Both comparisons existed before (proxy and eval); keep every match.
+			if strings.EqualFold(m, reqMethod) || strings.ToUpper(m) == strings.ToUpper(reqMethod) {
 				return true
 			}
 		} else if isASCII(m) && reqMethod == strings.ToUpper(m) {
@@ -613,28 +615,40 @@ func parseRulePattern(pattern string) (parsedPattern, bool) {
 	return p, true
 }
 
-func requestTail(u *url.URL) string {
-	// u.Path and u.Fragment are already single-pass percent-decoded by url.Parse;
-	// do not unescape them again so double-encoded sequences like %2561 stay %61.
-	// u.RawQuery is kept raw by url.Parse, so single-pass decode it here.
-	if !u.ForceQuery && u.RawQuery == "" && u.Fragment == "" {
-		return u.Path
+// decodeUnreserved decodes percent-escapes once, except those of reserved
+// characters and "%" itself: "/a%3Fb" and "/a?b" are different request targets.
+// Kept escapes get upper-case hex digits, so "%2f" equals "%2F".
+func decodeUnreserved(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
 	}
 	var sb strings.Builder
-	sb.WriteString(u.Path)
-	if u.ForceQuery || u.RawQuery != "" {
-		q, err := url.PathUnescape(u.RawQuery)
-		if err != nil {
-			q = u.RawQuery
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if c, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				if strings.IndexByte("%:/?#[]@!$&'()*+,;=\\", byte(c)) >= 0 {
+					sb.WriteString(strings.ToUpper(s[i : i+3]))
+				} else {
+					sb.WriteByte(byte(c))
+				}
+				i += 2
+				continue
+			}
 		}
-		sb.WriteByte('?')
-		sb.WriteString(q)
-	}
-	if u.Fragment != "" {
-		sb.WriteByte('#')
-		sb.WriteString(u.Fragment)
+		sb.WriteByte(s[i])
 	}
 	return sb.String()
+}
+
+func requestTail(u *url.URL) string {
+	tail := u.EscapedPath()
+	if u.ForceQuery || u.RawQuery != "" {
+		tail += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		tail += "#" + u.EscapedFragment()
+	}
+	return decodeUnreserved(tail)
 }
 
 func globComponentMatches(value, pattern string) bool {
@@ -780,11 +794,6 @@ func broadURLMatches(urlStr, pattern, matchType string) bool {
 	}
 }
 
-func staticURLMatches(urlStr, pattern, matchType string) bool {
-	u, err := url.Parse(urlStr)
-	return err == nil && staticURLMatchesParsed(u, pattern, matchType, false)
-}
-
 // staticURLMatchesParsed matches a parsed URL against pattern using strict
 // component semantics. Allow rules (isDeny == false) reject userinfo, non-ASCII
 // hosts, trailing-dot host mismatches, patterns without a host (e.g. "https://"),
@@ -853,13 +862,13 @@ func staticURLMatchesParsed(u *url.URL, pattern, matchType string, isDeny bool) 
 		}
 	}
 
-	reqTail := requestTail(u)
+	reqTail, patTail := requestTail(u), decodeUnreserved(pat.tail)
 
 	if matchType == "glob" {
 		if pat.hasAuthority && (reqPort != pat.port || !globComponentMatches(reqHost, patHost)) {
 			return false
 		}
-		return globComponentMatches(reqTail, pat.tail)
+		return globComponentMatches(reqTail, patTail)
 	}
 	if reqScheme != pat.scheme {
 		return false
@@ -868,9 +877,9 @@ func staticURLMatchesParsed(u *url.URL, pattern, matchType string, isDeny bool) 
 		return false
 	}
 	if matchType == "exact" {
-		return reqTail == pat.tail
+		return reqTail == patTail
 	}
-	return hasPrefixAtBoundary(reqTail, pat.tail)
+	return hasPrefixAtBoundary(reqTail, patTail)
 }
 
 // globToRegexp converts a glob pattern to a compiled regexp, caching the result.

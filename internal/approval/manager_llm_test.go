@@ -493,6 +493,12 @@ func TestValidateStaticRules(t *testing.T) {
 	}
 }
 
+// staticURLMatches runs the strict matcher that allow rules use.
+func staticURLMatches(urlStr, pattern, matchType string) bool {
+	u, err := url.Parse(urlStr)
+	return err == nil && staticURLMatchesParsed(u, pattern, matchType, false)
+}
+
 func TestStaticURLMatches(t *testing.T) {
 	cases := []struct {
 		urlStr    string
@@ -1055,11 +1061,67 @@ func TestStaticRuleMatcherSecurity(t *testing.T) {
 			want:   true,
 		},
 		{
-			name:   "exact allow does not match escaped slash when query has invalid escape",
+			name:   "exact allow matches its own text when query has invalid escape",
 			method: "GET",
 			rawURL: "https://api.example.test/v1%2Fread?tag=%zz",
 			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1%2Fread?tag=%zz", MatchType: "exact", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "exact allow keeps an escaped question mark in the path",
+			method: "GET",
+			rawURL: "https://api.example.test/v1%3Ftag=a",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1?tag=a", MatchType: "exact", Action: "allow"},
 			want:   false,
+		},
+		{
+			name:   "exact deny still matches an escaped question mark in the path",
+			method: "GET",
+			rawURL: "https://api.example.test/v1%3Ftag=a",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1?tag=a", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "exact allow keeps an escaped slash in the path",
+			method: "GET",
+			rawURL: "https://api.example.test/v1%2Fread",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1/read", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact allow ignores the case of hex digits",
+			method: "GET",
+			rawURL: "https://api.example.test/v1%2fread",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1%2Fread", MatchType: "exact", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "exact allow keeps an escaped ampersand in the query",
+			method: "GET",
+			rawURL: "https://api.example.test/v1?a=1%26b=2",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1?a=1&b=2", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact allow keeps a double escape apart from a single one",
+			method: "GET",
+			rawURL: "https://api.example.test/v1%253Ftag",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1%3Ftag", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix allow still covers escaped characters below it",
+			method: "GET",
+			rawURL: "https://api.example.test/v1/a%2Fb%3Fc",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1/", MatchType: "prefix", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "deny method keeps the original upper-case comparison",
+			method: "I",
+			rawURL: "https://api.example.test/v1",
+			rule:   types.StaticRule{Methods: []string{"\u0131"}, URLPattern: "https://api.example.test/v1", MatchType: "exact", Action: "deny"},
+			want:   true,
 		},
 		{
 			name:   "exact deny still matches escaped slash when query has invalid escape",

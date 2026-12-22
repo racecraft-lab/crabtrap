@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"github.com/brexhq/CrabTrap/internal/judge"
@@ -590,5 +591,465 @@ func TestStaticURLMatches(t *testing.T) {
 			t.Errorf("staticURLMatches(%q, %q, %q) = %v, want %v",
 				tc.urlStr, tc.pattern, tc.matchType, got, tc.want)
 		}
+	}
+}
+
+func TestStaticRuleMatcherSecurity(t *testing.T) {
+	cases := []struct {
+		name   string
+		method string
+		rawURL string
+		rule   types.StaticRule
+		want   bool
+	}{
+		// --- Weakness 1: userinfo / host-boundary separation ---
+		// exact
+		{
+			name:   "exact allow rejects escaped userinfo targeting evil host",
+			method: "GET",
+			rawURL: "https://api.example.com%2F@evil.test/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/@evil.test/v1", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact allow rejects plain userinfo on matching host",
+			method: "GET",
+			rawURL: "https://user:pass@api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/v1", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact deny still matches escaped userinfo targeting denied host",
+			method: "GET",
+			rawURL: "https://api.example.com%2F@evil.test/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://evil.test/v1", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "exact deny still matches plain userinfo on denied host",
+			method: "GET",
+			rawURL: "https://user:pass@evil.test/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://evil.test/v1", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		// prefix
+		{
+			name:   "prefix allow rejects escaped userinfo decoding to allowed prefix",
+			method: "GET",
+			rawURL: "https://api.example.com%2F@evil.test/steal",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix allow rejects escaped userinfo against host-only prefix",
+			method: "GET",
+			rawURL: "https://api.example.com%2F@evil.test/steal",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix allow rejects host suffix crossing host boundary",
+			method: "GET",
+			rawURL: "https://api.example.com.evil.test/",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix allow rejects plain userinfo on matching host",
+			method: "GET",
+			rawURL: "https://user@api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix deny still matches escaped userinfo targeting denied host",
+			method: "GET",
+			rawURL: "https://api.example.com%2F@evil.test/steal",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://evil.test/", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "prefix deny still matches plain userinfo on denied host",
+			method: "GET",
+			rawURL: "https://user@evil.test/steal",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://evil.test/", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "prefix deny still catches percent-encoded path",
+			method: "GET",
+			rawURL: "https://api.example.com/%61dmin/users",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/admin", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+		// glob
+		{
+			name:   "glob allow rejects escaped userinfo decoding to allowed host",
+			method: "GET",
+			rawURL: "https://api.example.com%2F@evil.test/steal",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "api.example.com/*", MatchType: "glob", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob allow rejects escaped userinfo against wildcard host",
+			method: "GET",
+			rawURL: "https://api.example.com%2F@evil.test/steal",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*.example.com/*", MatchType: "glob", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob allow rejects host suffix crossing host boundary",
+			method: "GET",
+			rawURL: "https://api.example.com.evil.test/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*.example.com/*", MatchType: "glob", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob allow rejects plain userinfo on matching host",
+			method: "GET",
+			rawURL: "https://user@api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "api.example.com/*", MatchType: "glob", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob deny still matches escaped userinfo targeting denied host",
+			method: "GET",
+			rawURL: "https://api.example.com%2F@evil.test/steal",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "evil.test/*", MatchType: "glob", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "glob deny still matches plain userinfo on denied wildcard host",
+			method: "GET",
+			rawURL: "https://user@sub.evil.test/steal",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*.evil.test/*", MatchType: "glob", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "glob deny still catches percent-encoded path",
+			method: "GET",
+			rawURL: "https://api.example.com/%61dmin/users",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "api.example.com/admin/*", MatchType: "glob", Action: "deny"},
+			want:   true,
+		},
+
+		// --- Weakness 2: HTTP method case sensitivity ---
+		{
+			name:   "exact allow rejects lowercase request method",
+			method: "get",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/v1", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact allow normalizes lowercase operator rule method to upper",
+			method: "GET",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"get"}, URLPattern: "https://api.example.com/v1", MatchType: "exact", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "exact allow rejects lowercase request method even when rule method is lowercase",
+			method: "get",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"get"}, URLPattern: "https://api.example.com/v1", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact allow empty method list matches any method",
+			method: "get",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{URLPattern: "https://api.example.com/v1", MatchType: "exact", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "exact deny still denies lowercase request method",
+			method: "get",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/v1", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "prefix allow rejects lowercase request method",
+			method: "get",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix allow normalizes lowercase operator rule method to upper",
+			method: "GET",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"get"}, URLPattern: "https://api.example.com/", MatchType: "prefix", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "prefix deny still denies lowercase request method",
+			method: "get",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "glob allow rejects lowercase request method",
+			method: "get",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "api.example.com/*", MatchType: "glob", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob allow normalizes lowercase operator rule method to upper",
+			method: "GET",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"get"}, URLPattern: "api.example.com/*", MatchType: "glob", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "glob deny still denies lowercase request method",
+			method: "get",
+			rawURL: "https://api.example.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "api.example.com/*", MatchType: "glob", Action: "deny"},
+			want:   true,
+		},
+
+		// --- Weakness 3: Unicode host case folding / non-ASCII host ---
+		{
+			name:   "exact allow rejects Unicode Kelvin-sign host",
+			method: "GET",
+			rawURL: "https://brex.o\u212ata.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://brex.okta.com/v1", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact allow rejects non-ASCII host without IDNA",
+			method: "GET",
+			rawURL: "https://ex\u00e4mple.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://ex\u00e4mple.com/v1", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact deny still denies Unicode Kelvin-sign host",
+			method: "GET",
+			rawURL: "https://brex.o\u212ata.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://brex.okta.com/v1", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "prefix allow rejects Unicode Kelvin-sign host",
+			method: "GET",
+			rawURL: "https://brex.o\u212ata.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://brex.okta.com/", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix deny still denies Unicode Kelvin-sign host",
+			method: "GET",
+			rawURL: "https://brex.o\u212ata.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://brex.okta.com/", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "prefix allow rejects Unicode long-s host",
+			method: "GET",
+			rawURL: "https://te\u017ft.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://test.com/", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix deny still denies Unicode long-s host",
+			method: "GET",
+			rawURL: "https://te\u017ft.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://test.com/", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "glob allow rejects Unicode Kelvin-sign host",
+			method: "GET",
+			rawURL: "https://brex.o\u212ata.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*.okta.com/*", MatchType: "glob", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob deny still denies Unicode Kelvin-sign host",
+			method: "GET",
+			rawURL: "https://brex.o\u212ata.com/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*.okta.com/*", MatchType: "glob", Action: "deny"},
+			want:   true,
+		},
+
+		// --- IPv6 host ---
+		{
+			name:   "exact allow matches IPv6 host with uppercase hex and default port",
+			method: "GET",
+			rawURL: "https://[2001:DB8::1]:443/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://[2001:db8::1]/v1", MatchType: "exact", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "prefix allow matches IPv6 host",
+			method: "GET",
+			rawURL: "https://[2001:db8::1]/v1/items",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://[2001:db8::1]/v1", MatchType: "prefix", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "prefix allow rejects IPv6 host with non-default port mismatch",
+			method: "GET",
+			rawURL: "https://[2001:db8::1]:8443/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://[2001:db8::1]/v1", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob allow matches IPv6 host with explicit port",
+			method: "GET",
+			rawURL: "https://[2001:db8::1]:8443/v1/items",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "[2001:db8::1]:8443/*", MatchType: "glob", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "prefix deny matches uncompressed IPv6 form",
+			method: "GET",
+			rawURL: "https://[0:0:0:0:0:0:0:1]/admin",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://[::1]/", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+
+		// --- Explicit and default ports ---
+		{
+			name:   "prefix allow matches explicit non-default port",
+			method: "GET",
+			rawURL: "https://api.example.com:8443/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com:8443/", MatchType: "prefix", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "prefix allow does not prefix-match port digits",
+			method: "GET",
+			rawURL: "https://api.example.com:8080/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com:808", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob allow rejects non-default port when rule omits port",
+			method: "GET",
+			rawURL: "https://api.example.com:8443/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "api.example.com/*", MatchType: "glob", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob allow matches explicit non-default port",
+			method: "GET",
+			rawURL: "https://api.example.com:8443/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "api.example.com:8443/*", MatchType: "glob", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "exact deny normalizes default port",
+			method: "GET",
+			rawURL: "https://api.example.com:443/secret",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/secret", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+
+		// --- Upper-case ASCII host ---
+		{
+			name:   "exact allow folds upper-case ASCII host",
+			method: "GET",
+			rawURL: "https://API.EXAMPLE.COM/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/v1", MatchType: "exact", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "prefix allow folds upper-case ASCII host",
+			method: "GET",
+			rawURL: "https://API.EXAMPLE.COM/v1/items",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/v1", MatchType: "prefix", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "glob allow folds upper-case ASCII host",
+			method: "GET",
+			rawURL: "https://API.EXAMPLE.COM/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*.example.com/*", MatchType: "glob", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "prefix deny folds upper-case ASCII host",
+			method: "GET",
+			rawURL: "https://API.EXAMPLE.COM/secret",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+
+		// --- Host with trailing dot ---
+		{
+			name:   "exact allow rejects trailing dot on request host",
+			method: "GET",
+			rawURL: "https://api.example.com./v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/v1", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix allow rejects trailing dot on request host",
+			method: "GET",
+			rawURL: "https://api.example.com./v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob allow rejects trailing dot on request host",
+			method: "GET",
+			rawURL: "https://api.example.com./v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*.example.com/*", MatchType: "glob", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact deny still denies host with trailing dot",
+			method: "GET",
+			rawURL: "https://api.example.com./v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/v1", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "prefix deny still denies host with trailing dot",
+			method: "GET",
+			rawURL: "https://api.example.com./v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com/", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "glob deny still denies host with trailing dot",
+			method: "GET",
+			rawURL: "https://api.example.com./v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*.example.com/*", MatchType: "glob", Action: "deny"},
+			want:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reqURL, err := url.Parse(tc.rawURL)
+			if err != nil {
+				t.Fatalf("url.Parse(%q): %v", tc.rawURL, err)
+			}
+			req := &http.Request{Method: tc.method, URL: reqURL}
+			if got := staticRuleMatches(tc.rule, req); got != tc.want {
+				t.Errorf("staticRuleMatches(%+v, %s %q) = %v, want %v", tc.rule, tc.method, tc.rawURL, got, tc.want)
+			}
+
+			gotMatched, gotAction := MatchesStaticRules(tc.method, tc.rawURL, []types.StaticRule{tc.rule})
+			if gotMatched != tc.want {
+				t.Errorf("MatchesStaticRules(%q, %q) matched = %v, want %v", tc.method, tc.rawURL, gotMatched, tc.want)
+			}
+			if tc.want {
+				wantAction := tc.rule.Action
+				if wantAction == "" {
+					wantAction = "allow"
+				}
+				if gotAction != wantAction {
+					t.Errorf("MatchesStaticRules(%q, %q) action = %q, want %q", tc.method, tc.rawURL, gotAction, wantAction)
+				}
+			}
+		})
 	}
 }

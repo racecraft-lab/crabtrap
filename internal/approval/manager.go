@@ -348,6 +348,7 @@ func staticMethodMatches(ruleMethods []string, reqMethod string, isDeny bool) bo
 	for _, m := range ruleMethods {
 		if isDeny {
 			// Both comparisons existed before (proxy and eval); keep every match.
+			//lint:ignore SA6005 ToUpper equates a few letters that EqualFold does not
 			if strings.EqualFold(m, reqMethod) || strings.ToUpper(m) == strings.ToUpper(reqMethod) {
 				return true
 			}

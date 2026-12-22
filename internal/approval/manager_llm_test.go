@@ -1024,6 +1024,78 @@ func TestStaticRuleMatcherSecurity(t *testing.T) {
 			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*.example.com/*", MatchType: "glob", Action: "deny"},
 			want:   true,
 		},
+
+		// --- Legacy deny compatibility vs strict allow ---
+		{
+			name:   "prefix allow rejects hostless scheme-only pattern",
+			method: "GET",
+			rawURL: "https://api.example.test/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://", MatchType: "prefix", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "prefix deny still matches hostless scheme-only pattern",
+			method: "GET",
+			rawURL: "https://api.example.test/v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://", MatchType: "prefix", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "glob allow rejects wildcard port pattern",
+			method: "GET",
+			rawURL: "https://api.example.com:8443/v1/read",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com:*/v1/*", MatchType: "glob", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "glob deny still matches wildcard port pattern",
+			method: "GET",
+			rawURL: "https://api.example.com:8443/v1/read",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.com:*/v1/*", MatchType: "glob", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "exact allow does not match escaped slash when query has invalid escape",
+			method: "GET",
+			rawURL: "https://api.example.test/v1%2Fread?tag=%zz",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1%2Fread?tag=%zz", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact deny still matches escaped slash when query has invalid escape",
+			method: "GET",
+			rawURL: "https://api.example.test/v1%2Fread?tag=%zz",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1%2Fread?tag=%zz", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "exact allow does not strip :443 from path tail",
+			method: "GET",
+			rawURL: "https://api.example.test/v1:443",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1", MatchType: "exact", Action: "allow"},
+			want:   false,
+		},
+		{
+			name:   "exact deny still matches legacy :443 suffix in path",
+			method: "GET",
+			rawURL: "https://api.example.test/v1:443",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/v1", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "glob allow matches wildcard-only host with trailing dot",
+			method: "GET",
+			rawURL: "https://api.example.test./v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*./v1", MatchType: "glob", Action: "allow"},
+			want:   true,
+		},
+		{
+			name:   "glob deny matches wildcard-only host with trailing dot",
+			method: "GET",
+			rawURL: "https://api.example.test./v1",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "*./v1", MatchType: "glob", Action: "deny"},
+			want:   true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1052,4 +1124,30 @@ func TestStaticRuleMatcherSecurity(t *testing.T) {
 			}
 		})
 	}
+
+	for _, action := range []string{"allow", "deny"} {
+		t.Run("validation refuses glob with scheme-like query and host wildcard ("+action+")", func(t *testing.T) {
+			err := ValidateStaticRules([]types.StaticRule{{
+				Methods:    []string{"GET"},
+				URLPattern: "api-*x.example.test/v1?next=https://docs.example.test/",
+				MatchType:  "glob",
+				Action:     action,
+			}})
+			if err == nil {
+				t.Error("expected ValidateStaticRules error, got nil")
+			}
+		})
+	}
+
+	t.Run("MatchesStaticRules with unparseable URL", func(t *testing.T) {
+		rawURL := "https://api.example.test/v1/%zz"
+		allowRule := types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/", MatchType: "prefix", Action: "allow"}
+		if matched, action := MatchesStaticRules("GET", rawURL, []types.StaticRule{allowRule}); matched || action != "" {
+			t.Errorf("allow MatchesStaticRules(%q) = (%v, %q), want (false, \"\")", rawURL, matched, action)
+		}
+		denyRule := types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/", MatchType: "prefix", Action: "deny"}
+		if matched, action := MatchesStaticRules("GET", rawURL, []types.StaticRule{denyRule}); !matched || action != "deny" {
+			t.Errorf("deny MatchesStaticRules(%q) = (%v, %q), want (true, \"deny\")", rawURL, matched, action)
+		}
+	})
 }

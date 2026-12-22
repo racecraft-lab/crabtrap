@@ -619,10 +619,12 @@ func parseRulePattern(pattern string) (parsedPattern, bool) {
 // rules. It decodes percent-escapes once, except of characters that change the
 // target: "/a%3Fb" and "/a?b" differ, and so do "?a=1%26b" and "?a=1&b".
 // Non-ASCII bytes are always written as escapes, so invalid UTF-8 cannot make
-// two targets look equal. Kept escapes get upper-case hex digits.
-func normalizeTail(s string) string {
+// two targets look equal. "*" is always written as "%2A", except in a glob
+// pattern, where a plain "*" is the wildcard. Kept escapes get upper-case hex
+// digits.
+func normalizeTail(s string, isGlobPattern bool) string {
 	var sb strings.Builder
-	keep := "%/?#;\\"
+	keep, part := "%*/?#;\\", '/' // part: '/' path, '?' query, '#' fragment
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '%' && i+2 < len(s) {
@@ -637,13 +639,15 @@ func normalizeTail(s string) string {
 			}
 		}
 		switch {
-		case c >= 0x80:
+		case c >= 0x80 || (c == '*' && !isGlobPattern):
 			fmt.Fprintf(&sb, "%%%02X", c)
 			continue
-		case c == '?':
-			keep = "%&=+#;"
 		case c == '#':
-			keep = "%"
+			keep, part = "%*", '#'
+		case (part == '/' && c == '?') || (part == '?' && (c == '&' || c == ';')):
+			keep, part = "%*&+#;=", '?' // start of a query name
+		case part == '?' && c == '=':
+			keep = "%*&+#;" // "=" is plain text inside a query value
 		}
 		sb.WriteByte(c)
 	}
@@ -658,7 +662,7 @@ func requestTail(u *url.URL) string {
 	if u.Fragment != "" {
 		tail += "#" + u.EscapedFragment()
 	}
-	return normalizeTail(tail)
+	return normalizeTail(tail, false)
 }
 
 func globComponentMatches(value, pattern string) bool {
@@ -872,7 +876,7 @@ func staticURLMatchesParsed(u *url.URL, pattern, matchType string, isDeny bool) 
 		}
 	}
 
-	reqTail, patTail := requestTail(u), normalizeTail(pat.tail)
+	reqTail, patTail := requestTail(u), normalizeTail(pat.tail, matchType == "glob")
 
 	if matchType == "glob" {
 		if pat.hasAuthority && (reqPort != pat.port || !globComponentMatches(reqHost, patHost)) {

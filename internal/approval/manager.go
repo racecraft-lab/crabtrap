@@ -7,9 +7,11 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -314,41 +316,62 @@ func staticRuleDecision(decision types.DecisionType, policyID, approvedBy, chann
 
 // staticRuleMatches reports whether the given rule matches req.
 func staticRuleMatches(rule types.StaticRule, req *http.Request) bool {
-	method := strings.ToUpper(req.Method)
-	if len(rule.Methods) > 0 {
-		matched := false
-		for _, m := range rule.Methods {
-			if strings.ToUpper(m) == method {
-				matched = true
-				break
+	if req == nil || req.URL == nil {
+		return false
+	}
+	return staticRuleMatchesURL(rule, req.Method, req.URL.String(), req.URL)
+}
+
+// staticRuleMatchesURL evaluates rule against a request method and URL.
+// Allow rules use only the strict parsed matcher (case-sensitive request
+// method, no userinfo, ASCII-only host folding, exact trailing dot), so a
+// pattern without a host or with a wildcard port intentionally never matches
+// as an allow rule. Deny rules match when either the original broad string
+// matcher or the strict parsed matcher (ignoring userinfo, request-host
+// trailing dots, and Unicode host case differences) matches, so no deny rule
+// loses coverage and unparseable URLs (reqURL == nil) can still be denied.
+func staticRuleMatchesURL(rule types.StaticRule, method, rawURL string, reqURL *url.URL) bool {
+	isDeny := rule.Action == "deny"
+	if !staticMethodMatches(rule.Methods, method, isDeny) {
+		return false
+	}
+	if isDeny && broadURLMatches(rawURL, rule.URLPattern, rule.MatchType) {
+		return true
+	}
+	return staticURLMatchesParsed(reqURL, rule.URLPattern, rule.MatchType, isDeny)
+}
+
+func staticMethodMatches(ruleMethods []string, reqMethod string, isDeny bool) bool {
+	if len(ruleMethods) == 0 {
+		return true
+	}
+	for _, m := range ruleMethods {
+		if isDeny {
+			// Both comparisons existed before (proxy and eval); keep every match.
+			//lint:ignore SA6005 ToUpper equates a few letters that EqualFold does not
+			if strings.EqualFold(m, reqMethod) || strings.ToUpper(m) == strings.ToUpper(reqMethod) {
+				return true
 			}
-		}
-		if !matched {
-			return false
+		} else if isASCII(m) && reqMethod == strings.ToUpper(m) {
+			return true
 		}
 	}
-	return staticURLMatches(req.URL.String(), rule.URLPattern, rule.MatchType)
+	return false
 }
 
 // MatchesStaticRules returns whether the given method+URL matches any static rule,
 // and if so, the action of the winning rule ("allow" or "deny"). Deny takes priority.
 // Used by the eval runner to mirror production static-rule behaviour.
+// If rawURL does not parse, allow rules never match, while deny rules can still
+// match through the broad string matcher.
 func MatchesStaticRules(method, rawURL string, rules []types.StaticRule) (matched bool, action string) {
+	reqURL, err := url.Parse(rawURL)
+	if err != nil {
+		reqURL = nil
+	}
 	var hasAllow, hasDeny bool
 	for _, rule := range rules {
-		if len(rule.Methods) > 0 {
-			methodMatched := false
-			for _, m := range rule.Methods {
-				if strings.EqualFold(m, method) {
-					methodMatched = true
-					break
-				}
-			}
-			if !methodMatched {
-				continue
-			}
-		}
-		if staticURLMatches(rawURL, rule.URLPattern, rule.MatchType) {
+		if staticRuleMatchesURL(rule, method, rawURL, reqURL) {
 			if rule.Action == "deny" {
 				hasDeny = true
 			} else {
@@ -378,15 +401,11 @@ func ValidateStaticRules(rules []types.StaticRule) error {
 			return fmt.Errorf("rule %d: invalid match_type %q: must be prefix, exact, or glob", i, rule.MatchType)
 		}
 		if rule.MatchType == "glob" {
-			// Strip scheme before validation and regexp compilation so the cached regex
-			// has the same inAuthority semantics as the match-time path. Without this,
-			// the "://" in the pattern would prematurely end the authority during
-			// compile-check, caching a wrong-semantics regex.
-			pattern := rule.URLPattern
-			// Strip scheme if present
-			if idx := strings.Index(pattern, "://"); idx >= 0 {
-				pattern = pattern[idx+3:]
-			}
+			// Split scheme and authority with parseRulePattern so validation
+			// and matching agree on where the authority ends (e.g. a "://"
+			// inside a query does not skip the authority wildcard check).
+			pat, _ := parseRulePattern(rule.URLPattern)
+			pattern := pat.authority + pat.tail
 
 			// Compile-check the pattern (operates on scheme-stripped form for correct semantics)
 			if _, err := globToRegexp(pattern); err != nil {
@@ -394,20 +413,10 @@ func ValidateStaticRules(rules []types.StaticRule) error {
 			}
 
 			// Reject glob patterns with unsafe wildcards in the authority portion.
-			// Find the authority portion (before first '/', '?', or '#')
-			authorityEnd := len(pattern)
-			for pos, c := range pattern {
-				if c == '/' || c == '?' || c == '#' {
-					authorityEnd = pos
-					break
-				}
-			}
-			authority := pattern[:authorityEnd]
-
-			// Check for wildcards in authority:
 			// - "*." at position 0 is OK (multi-label subdomain form, e.g. "*.github.com/*")
 			// - "*." at any other position is UNSAFE (e.g. "api.*.com/*" matches "api.github.com.evil.com")
 			// - Bare "*" anywhere in authority is UNSAFE (e.g. "api.github.com*/*")
+			authority := pat.authority
 			for pos := 0; pos < len(authority); pos++ {
 				if authority[pos] == '*' {
 					if pos+1 < len(authority) && authority[pos+1] == '.' {
@@ -447,12 +456,237 @@ var globCache = struct {
 	m map[string]*regexp.Regexp
 }{m: make(map[string]*regexp.Regexp)}
 
-// stripDefaultPort removes the default port from a URL string so that
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isURLDelim(b byte) bool {
+	return b == '/' || b == '?' || b == '#'
+}
+
+func hasPrefixAtBoundary(s, prefix string) bool {
+	if prefix == "" {
+		return s == "" || isURLDelim(s[0])
+	}
+	if !strings.HasPrefix(s, prefix) {
+		return false
+	}
+	if isURLDelim(prefix[len(prefix)-1]) {
+		return true
+	}
+	rem := s[len(prefix):]
+	return rem == "" || isURLDelim(rem[0])
+}
+
+// stripDefaultPort returns "" when port is the well-known default port for
+// scheme (:443 for https, :80 for http), and port unchanged otherwise.
+func stripDefaultPort(scheme, port string) string {
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		return ""
+	}
+	return port
+}
+
+// splitAuthorityHostPort splits a host[:port] authority (without userinfo)
+// into host (with IPv6 brackets removed), port, and whether it was a bracketed
+// IPv6 literal. Valid IPv6 literals are canonicalized so equivalent encodings
+// compare equal.
+func splitAuthorityHostPort(authority string) (host, port string, isIPv6, ok bool) {
+	if authority == "" {
+		return "", "", false, false
+	}
+	for i := 0; i < len(authority); i++ {
+		c := authority[i]
+		if c <= 0x20 || c == 0x7f || c == '@' || c == '/' || c == '?' || c == '#' || c == '\\' {
+			return "", "", false, false
+		}
+	}
+
+	if authority[0] == '[' {
+		closeIdx := strings.IndexByte(authority, ']')
+		if closeIdx < 2 {
+			return "", "", false, false
+		}
+		host = authority[1:closeIdx]
+		if strings.ContainsAny(host, "[]") {
+			return "", "", false, false
+		}
+		rem := authority[closeIdx+1:]
+		if rem != "" {
+			if rem[0] != ':' {
+				return "", "", false, false
+			}
+			port = rem[1:]
+		}
+		isIPv6 = true
+	} else {
+		if strings.ContainsAny(authority, "[]") {
+			return "", "", false, false
+		}
+		var hasColon bool
+		host, port, hasColon = strings.Cut(authority, ":")
+		if host == "" || (hasColon && strings.Contains(port, ":")) {
+			return "", "", false, false
+		}
+	}
+	if port != "" && !isDigits(port) {
+		return "", "", false, false
+	}
+	if isIPv6 {
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
+			host = addr.String()
+		}
+	}
+	return host, port, isIPv6, true
+}
+
+type parsedPattern struct {
+	scheme       string
+	hasAuthority bool
+	authority    string
+	host         string
+	port         string
+	isIPv6       bool
+	tail         string
+}
+
+func parseRulePattern(pattern string) (parsedPattern, bool) {
+	if pattern == "" {
+		return parsedPattern{}, false
+	}
+
+	var p parsedPattern
+	rest := pattern
+	schemeValid := true
+	if i := strings.Index(pattern, "://"); i >= 0 {
+		firstDelim := strings.IndexAny(pattern, "/?#")
+		if firstDelim < 0 || i < firstDelim {
+			scheme := pattern[:i]
+			if i > 0 && isASCII(scheme) {
+				p.scheme = strings.ToLower(scheme)
+			} else {
+				schemeValid = false
+			}
+			rest = pattern[i+len("://"):]
+			p.hasAuthority = true
+		}
+	}
+	if !p.hasAuthority {
+		if isURLDelim(pattern[0]) {
+			p.tail = pattern
+			return p, true
+		}
+		p.hasAuthority = true
+	}
+
+	if authorityEnd := strings.IndexAny(rest, "/?#"); authorityEnd < 0 {
+		p.authority = rest
+	} else {
+		p.authority = rest[:authorityEnd]
+		p.tail = rest[authorityEnd:]
+	}
+
+	if !schemeValid {
+		return p, false
+	}
+	host, port, isIPv6, ok := splitAuthorityHostPort(p.authority)
+	if !ok {
+		return p, false
+	}
+	p.host = host
+	p.port = stripDefaultPort(p.scheme, port)
+	p.isIPv6 = isIPv6
+	return p, true
+}
+
+// normalizeTail brings a path-query-fragment string to one spelling for allow
+// rules. It decodes percent-escapes once. A byte whose escape changes the
+// target ("/a%3Fb" is not "/a?b", "?a=1%26b" is not "?a=1&b"), a "*" and every
+// non-ASCII byte become one private-use rune each. No rule text can equal such
+// a rune by accident, and a glob cannot match a part of it. In a glob pattern a
+// plain "*" stays the wildcard.
+func normalizeTail(s string, isGlobPattern, isDeny bool) string {
+	const inPath, inName, inOther = "%*/?#;\\", "%*&+#;=", "%*&+#;=/?\\"
+	opaque := func(b byte) rune { return 0xE000 + rune(b) }
+	var sb strings.Builder
+	keep, inQuery := inPath, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '%' && i+2 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
+				i += 2
+				if v >= 0x80 || strings.IndexByte(keep, byte(v)) >= 0 {
+					sb.WriteRune(opaque(byte(v)))
+				} else {
+					sb.WriteByte(byte(v))
+				}
+				continue
+			}
+		}
+		switch {
+		case c == '%' && keep != inPath && !isDeny: // malformed in a query: an allow rule needs the same spelling
+			sb.WriteRune(0xE100)
+			continue
+		case c >= 0x80 || c == '%' || (c == '*' && !isGlobPattern): // a stray "%" means "%25"
+			sb.WriteRune(opaque(c))
+			continue
+		case c == '#':
+			keep, inQuery = inOther, false
+		case (keep == inPath && c == '?') || (inQuery && (c == '&' || c == ';')):
+			keep, inQuery = inName, true
+		case inQuery && c == '=':
+			keep = "%*&+#;" // "=" is plain text inside a query value
+		}
+		sb.WriteByte(c)
+	}
+	return sb.String()
+}
+
+func requestTail(u *url.URL, isDeny bool) string {
+	tail := u.EscapedPath()
+	if u.ForceQuery || u.RawQuery != "" {
+		tail += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		tail += "#" + u.EscapedFragment()
+	}
+	return normalizeTail(tail, false, isDeny)
+}
+
+func globComponentMatches(value, pattern string) bool {
+	if !strings.Contains(pattern, "*") {
+		return value == pattern
+	}
+	re, err := globToRegexp(pattern)
+	if err != nil {
+		return false
+	}
+	return re.MatchString(value)
+}
+
+// stripDefaultPortRaw removes the default port from a URL string so that
 // "https://example.com:443/path" and "https://example.com/path" are treated
 // identically. Only the two well-known defaults are stripped: :443 for https
 // and :80 for http. This prevents false-negative rule matches when an HTTP
 // client includes the redundant default port in the Host header.
-func stripDefaultPort(rawURL string) string {
+func stripDefaultPortRaw(rawURL string) string {
 	// Fast path: no port present at all.
 	if !strings.Contains(rawURL, "://") {
 		return rawURL
@@ -506,7 +740,9 @@ func lowerAuthority(s string) string {
 	return strings.ToLower(s[:schemeEnd]) + userinfo + strings.ToLower(host) + rest[end:]
 }
 
-func staticURLMatches(urlStr, pattern, matchType string) bool {
+// broadURLMatches is the original string matcher, kept unchanged for deny rules
+// so that no existing deny rule loses coverage. Allow rules never use it.
+func broadURLMatches(urlStr, pattern, matchType string) bool {
 	// Decode percent-encoding so that e.g. "/%61dmin" matches a rule for "/admin".
 	// Use a single-pass decode only — do NOT decode recursively to prevent
 	// double-encoding bypasses (e.g. "%2561" must decode to "%61", not "a").
@@ -522,7 +758,7 @@ func staticURLMatches(urlStr, pattern, matchType string) bool {
 	// authority is folded; the path and query are left as-is because those
 	// are case-sensitive.
 	//
-	// This runs before stripDefaultPort because that function matches the
+	// This runs before stripDefaultPortRaw because that function matches the
 	// scheme case-sensitively, so an uppercase scheme would otherwise keep
 	// its redundant default port.
 	decoded = lowerAuthority(decoded)
@@ -530,8 +766,8 @@ func staticURLMatches(urlStr, pattern, matchType string) bool {
 
 	// Normalize away default ports so that e.g. "https://host:443/path"
 	// matches a rule written as "https://host/path" and vice-versa.
-	decoded = stripDefaultPort(decoded)
-	normalizedPattern = stripDefaultPort(normalizedPattern)
+	decoded = stripDefaultPortRaw(decoded)
+	normalizedPattern = stripDefaultPortRaw(normalizedPattern)
 
 	switch matchType {
 	case "exact":
@@ -575,6 +811,94 @@ func staticURLMatches(urlStr, pattern, matchType string) bool {
 		rem := decoded[len(normalizedPattern):]
 		return rem == "" || rem[0] == '/' || rem[0] == '?' || rem[0] == '#'
 	}
+}
+
+// staticURLMatchesParsed matches a parsed URL against pattern using strict
+// component semantics. Allow rules (isDeny == false) reject userinfo, non-ASCII
+// hosts, trailing-dot host mismatches, patterns without a host (e.g. "https://"),
+// and wildcard ports. For deny rules (isDeny == true), userinfo is ignored, a
+// trailing dot on the request host is ignored, and host matching folds Unicode
+// case lookalikes.
+func staticURLMatchesParsed(u *url.URL, pattern, matchType string, isDeny bool) bool {
+	if u == nil || u.Opaque != "" {
+		return false
+	}
+	// Requests with userinfo never match allow rules. For deny rules, ignore
+	// userinfo so credentials in the URL cannot dodge a deny rule targeting the
+	// actual destination host.
+	if !isDeny && u.User != nil {
+		return false
+	}
+
+	pat, ok := parseRulePattern(pattern)
+	if !ok {
+		return false
+	}
+
+	if !isASCII(u.Scheme) {
+		return false
+	}
+	reqScheme := strings.ToLower(u.Scheme)
+	reqHasAuthority := u.Host != ""
+	if reqHasAuthority != pat.hasAuthority {
+		return false
+	}
+
+	var reqHost, reqPort string
+	var reqIsIPv6 bool
+	if reqHasAuthority {
+		reqHost, reqPort, reqIsIPv6, ok = splitAuthorityHostPort(u.Host)
+		if !ok {
+			return false
+		}
+		reqPort = stripDefaultPort(reqScheme, reqPort)
+	}
+
+	var patHost string
+	if pat.hasAuthority {
+		if reqIsIPv6 != pat.isIPv6 {
+			return false
+		}
+		if isDeny {
+			if reqIsIPv6 {
+				reqHost = strings.ToLower(reqHost)
+				patHost = strings.ToLower(pat.host)
+			} else {
+				// Unicode case folding catches lookalikes such as Kelvin sign (U+212A -> k)
+				// and long s (U+017F -> s) that IDNA/UTS46 maps to ASCII, and trimming a
+				// single trailing dot on the request host prevents FQDN-form deny evasion.
+				reqHost = strings.TrimSuffix(strings.ToLower(strings.ToUpper(reqHost)), ".")
+				patHost = strings.ToLower(strings.ToUpper(pat.host))
+			}
+		} else {
+			// Without an IDNA dependency, non-ASCII request hosts never match
+			// allow rules; ASCII hosts use ASCII case folding only.
+			if !isASCII(reqHost) || !isASCII(pat.host) {
+				return false
+			}
+			reqHost = strings.ToLower(reqHost)
+			patHost = strings.ToLower(pat.host)
+		}
+	}
+
+	reqTail, patTail := requestTail(u, isDeny), normalizeTail(pat.tail, matchType == "glob", isDeny)
+
+	if matchType == "glob" {
+		if pat.hasAuthority && (reqPort != pat.port || !globComponentMatches(reqHost, patHost)) {
+			return false
+		}
+		return globComponentMatches(reqTail, patTail)
+	}
+	if reqScheme != pat.scheme {
+		return false
+	}
+	if pat.hasAuthority && (reqHost != patHost || reqPort != pat.port) {
+		return false
+	}
+	if matchType == "exact" {
+		return reqTail == patTail
+	}
+	return hasPrefixAtBoundary(reqTail, patTail)
 }
 
 // globToRegexp converts a glob pattern to a compiled regexp, caching the result.

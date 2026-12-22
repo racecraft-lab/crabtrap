@@ -622,7 +622,7 @@ func parseRulePattern(pattern string) (parsedPattern, bool) {
 // non-ASCII byte become one private-use rune each. No rule text can equal such
 // a rune by accident, and a glob cannot match a part of it. In a glob pattern a
 // plain "*" stays the wildcard.
-func normalizeTail(s string, isGlobPattern bool) string {
+func normalizeTail(s string, isGlobPattern, isDeny bool) string {
 	const inPath, inName, inOther = "%*/?#;\\", "%*&+#;=", "%*&+#;=/?\\"
 	opaque := func(b byte) rune { return 0xE000 + rune(b) }
 	var sb strings.Builder
@@ -641,10 +641,10 @@ func normalizeTail(s string, isGlobPattern bool) string {
 			}
 		}
 		switch {
-		case c == '%' && keep != inPath: // malformed in a query: equal only to itself
+		case c == '%' && keep != inPath && !isDeny: // malformed in a query: an allow rule needs the same spelling
 			sb.WriteRune(0xE100)
 			continue
-		case c >= 0x80 || c == '%' || (c == '*' && !isGlobPattern): // a stray "%" in a path rule means "%25"
+		case c >= 0x80 || c == '%' || (c == '*' && !isGlobPattern): // a stray "%" means "%25"
 			sb.WriteRune(opaque(c))
 			continue
 		case c == '#':
@@ -659,7 +659,7 @@ func normalizeTail(s string, isGlobPattern bool) string {
 	return sb.String()
 }
 
-func requestTail(u *url.URL) string {
+func requestTail(u *url.URL, isDeny bool) string {
 	tail := u.EscapedPath()
 	if u.ForceQuery || u.RawQuery != "" {
 		tail += "?" + u.RawQuery
@@ -667,7 +667,7 @@ func requestTail(u *url.URL) string {
 	if u.Fragment != "" {
 		tail += "#" + u.EscapedFragment()
 	}
-	return normalizeTail(tail, false)
+	return normalizeTail(tail, false, isDeny)
 }
 
 func globComponentMatches(value, pattern string) bool {
@@ -881,7 +881,7 @@ func staticURLMatchesParsed(u *url.URL, pattern, matchType string, isDeny bool) 
 		}
 	}
 
-	reqTail, patTail := requestTail(u), normalizeTail(pat.tail, matchType == "glob")
+	reqTail, patTail := requestTail(u, isDeny), normalizeTail(pat.tail, matchType == "glob", isDeny)
 
 	if matchType == "glob" {
 		if pat.hasAuthority && (reqPort != pat.port || !globComponentMatches(reqHost, patHost)) {

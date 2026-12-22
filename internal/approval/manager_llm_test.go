@@ -1278,6 +1278,20 @@ func TestStaticRuleMatcherSecurity(t *testing.T) {
 			want:   true,
 		},
 		{
+			name:   "exact deny still covers a stray query percent sign",
+			method: "GET",
+			rawURL: "https://api.example.test/labels?label=%",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/labels?label=%25", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		{
+			name:   "exact deny still covers a cut query escape",
+			method: "GET",
+			rawURL: "https://api.example.test/labels?label=%2",
+			rule:   types.StaticRule{Methods: []string{"GET"}, URLPattern: "https://api.example.test/labels?label=%252", MatchType: "exact", Action: "deny"},
+			want:   true,
+		},
+		{
 			name:   "deny method keeps the original upper-case comparison",
 			method: "I",
 			rawURL: "https://api.example.test/v1",

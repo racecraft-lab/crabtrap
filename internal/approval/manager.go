@@ -616,22 +616,23 @@ func parseRulePattern(pattern string) (parsedPattern, bool) {
 }
 
 // normalizeTail brings a path-query-fragment string to one spelling for allow
-// rules. It decodes percent-escapes once, except of characters that change the
-// target: "/a%3Fb" and "/a?b" differ, and so do "?a=1%26b" and "?a=1&b".
-// Non-ASCII bytes are always written as escapes, so invalid UTF-8 cannot make
-// two targets look equal. "*" is always written as "%2A", except in a glob
-// pattern, where a plain "*" is the wildcard. Kept escapes get upper-case hex
-// digits.
+// rules. It decodes percent-escapes once. A byte whose escape changes the
+// target ("/a%3Fb" is not "/a?b", "?a=1%26b" is not "?a=1&b"), a "*" and every
+// non-ASCII byte become one private-use rune each. No rule text can equal such
+// a rune by accident, and a glob cannot match a part of it. In a glob pattern a
+// plain "*" stays the wildcard.
 func normalizeTail(s string, isGlobPattern bool) string {
+	const inPath, inName, inOther = "%*/?#;\\", "%*&+#;=", "%*&+#;=/?\\"
+	opaque := func(b byte) rune { return 0xE000 + rune(b) }
 	var sb strings.Builder
-	keep, part := "%*/?#;\\", '/' // part: '/' path, '?' query, '#' fragment
+	keep, inQuery := inPath, false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '%' && i+2 < len(s) {
 			if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
 				i += 2
 				if v >= 0x80 || strings.IndexByte(keep, byte(v)) >= 0 {
-					fmt.Fprintf(&sb, "%%%02X", v)
+					sb.WriteRune(opaque(byte(v)))
 				} else {
 					sb.WriteByte(byte(v))
 				}
@@ -640,13 +641,13 @@ func normalizeTail(s string, isGlobPattern bool) string {
 		}
 		switch {
 		case c >= 0x80 || (c == '*' && !isGlobPattern):
-			fmt.Fprintf(&sb, "%%%02X", c)
+			sb.WriteRune(opaque(c))
 			continue
 		case c == '#':
-			keep, part = "%*", '#'
-		case (part == '/' && c == '?') || (part == '?' && (c == '&' || c == ';')):
-			keep, part = "%*&+#;=", '?' // start of a query name
-		case part == '?' && c == '=':
+			keep, inQuery = inOther, false
+		case (keep == inPath && c == '?') || (inQuery && (c == '&' || c == ';')):
+			keep, inQuery = inName, true
+		case inQuery && c == '=':
 			keep = "%*&+#;" // "=" is plain text inside a query value
 		}
 		sb.WriteByte(c)

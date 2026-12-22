@@ -615,27 +615,37 @@ func parseRulePattern(pattern string) (parsedPattern, bool) {
 	return p, true
 }
 
-// decodeUnreserved decodes percent-escapes once, except those of reserved
-// characters and "%" itself: "/a%3Fb" and "/a?b" are different request targets.
-// Kept escapes get upper-case hex digits, so "%2f" equals "%2F".
-func decodeUnreserved(s string) string {
-	if !strings.Contains(s, "%") {
-		return s
-	}
+// normalizeTail brings a path-query-fragment string to one spelling for allow
+// rules. It decodes percent-escapes once, except of characters that change the
+// target: "/a%3Fb" and "/a?b" differ, and so do "?a=1%26b" and "?a=1&b".
+// Non-ASCII bytes are always written as escapes, so invalid UTF-8 cannot make
+// two targets look equal. Kept escapes get upper-case hex digits.
+func normalizeTail(s string) string {
 	var sb strings.Builder
+	keep := "%/?#;\\"
 	for i := 0; i < len(s); i++ {
-		if s[i] == '%' && i+2 < len(s) {
-			if c, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
-				if strings.IndexByte("%:/?#[]@!$&'()*+,;=\\", byte(c)) >= 0 {
-					sb.WriteString(strings.ToUpper(s[i : i+3]))
-				} else {
-					sb.WriteByte(byte(c))
-				}
+		c := s[i]
+		if c == '%' && i+2 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+3], 16, 8); err == nil {
 				i += 2
+				if v >= 0x80 || strings.IndexByte(keep, byte(v)) >= 0 {
+					fmt.Fprintf(&sb, "%%%02X", v)
+				} else {
+					sb.WriteByte(byte(v))
+				}
 				continue
 			}
 		}
-		sb.WriteByte(s[i])
+		switch {
+		case c >= 0x80:
+			fmt.Fprintf(&sb, "%%%02X", c)
+			continue
+		case c == '?':
+			keep = "%&=+#;"
+		case c == '#':
+			keep = "%"
+		}
+		sb.WriteByte(c)
 	}
 	return sb.String()
 }
@@ -648,7 +658,7 @@ func requestTail(u *url.URL) string {
 	if u.Fragment != "" {
 		tail += "#" + u.EscapedFragment()
 	}
-	return decodeUnreserved(tail)
+	return normalizeTail(tail)
 }
 
 func globComponentMatches(value, pattern string) bool {
@@ -862,7 +872,7 @@ func staticURLMatchesParsed(u *url.URL, pattern, matchType string, isDeny bool) 
 		}
 	}
 
-	reqTail, patTail := requestTail(u), decodeUnreserved(pat.tail)
+	reqTail, patTail := requestTail(u), normalizeTail(pat.tail)
 
 	if matchType == "glob" {
 		if pat.hasAuthority && (reqPort != pat.port || !globComponentMatches(reqHost, patHost)) {

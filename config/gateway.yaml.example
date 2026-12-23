@@ -14,7 +14,9 @@ proxy:
   #     port: 443
   #     user_id: example-gateway
   #     category: external-service
-  #     # Optional. IPv4 ranges that this host may resolve to, for this rule only.
+  #     # Optional. With this field, the host may resolve only to IPv4 addresses
+  #     # in these ranges. One public, IPv6 or other answer refuses the connection.
+  #     # The answers must come from DNS, not from the hosts file.
   #     # Each is /12 or narrower, inside 10.0.0.0/8, 172.16.0.0/12,
   #     # 192.168.0.0/16 or 100.64.0.0/10.
   #     allowed_private_cidrs:

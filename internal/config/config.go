@@ -83,7 +83,7 @@ type OpaqueConnectRule struct {
 	UserID   string `yaml:"user_id"`
 	Category string `yaml:"category"`
 
-	// AllowedPrivateCIDRs exempts private DNS answers for this rule only (default: none).
+	// AllowedPrivateCIDRs, when set, are the only addresses this rule may dial.
 	AllowedPrivateCIDRs []string `yaml:"allowed_private_cidrs"`
 }
 

@@ -193,7 +193,7 @@ func safeDialContext(ctx context.Context, network, addr string, allowedCIDRs []*
 	return dialValidated(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
 }
 
-// dialValidated connects to an IP address that safeDialContext has checked.
+// dialValidated connects to an IP address that the caller has checked.
 // Tests replace it to observe that address.
 var dialValidated = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 

@@ -28,7 +28,8 @@ func (opaqueUsers) GetUserByGatewayAuthToken(token string) (string, bool) {
 	return user, ok
 }
 
-// answerDNS makes every A lookup of this test return the given addresses.
+// answerDNS makes the lookups of this test return the given addresses: A for
+// dotted ones, AAAA for the rest.
 func answerDNS(t *testing.T, addresses ...string) {
 	t.Helper()
 	server, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -53,11 +54,15 @@ func answerDNS(t *testing.T, addresses ...string) {
 			reply := append([]byte{}, query[:end]...)
 			binary.BigEndian.PutUint16(reply[2:], 0x8180)
 			clear(reply[6:12])
-			if binary.BigEndian.Uint16(query[end-4:]) == 1 {
-				binary.BigEndian.PutUint16(reply[6:], uint16(len(addresses)))
-				for _, address := range addresses {
-					reply = append(reply, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4)
-					reply = append(reply, net.ParseIP(address).To4()...)
+			for _, address := range addresses {
+				kind, data := uint16(28), net.ParseIP(address).To16()
+				if !strings.Contains(address, ":") {
+					kind, data = 1, data.To4()
+				}
+				if binary.BigEndian.Uint16(query[end-4:]) == kind {
+					reply[7]++
+					reply = append(reply, 0xc0, 12, 0, byte(kind), 0, 1, 0, 0, 0, 0, 0, byte(len(data)))
+					reply = append(reply, data...)
 				}
 			}
 			_, _ = server.WriteTo(reply, peer)
@@ -96,6 +101,14 @@ func TestOpaqueConnectPrivateCIDRs(t *testing.T) {
 		{"same shared space outside the range", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"100.80.0.10"}, 502},
 		{"other private address", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"10.0.0.10"}, 502},
 		{"one answer outside the range", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"100.64.0.10", "10.0.0.10"}, 502},
+		{"public address", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"203.0.113.10"}, 502},
+		{"public then allowed", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"203.0.113.10", "100.64.0.10"}, 502},
+		{"allowed then public", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"100.64.0.10", "203.0.113.10"}, 502},
+		{"public IPv6 beside allowed", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"100.64.0.10", "2001:db8::10"}, 502},
+		{"NAT64 of an allowed address", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"64:ff9b::100.64.0.10"}, 502},
+		{"6to4 of an allowed address", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"2002:6440:a::1"}, 502},
+		{"IPv4-mapped IPv6 of an allowed address", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"::ffff:100.64.0.10"}, 502},
+		{"public address without the field", []config.OpaqueConnectRule{rule(private.Host, "reader")}, "reader", private.Host, []string{"203.0.113.10"}, 200},
 		{"loopback", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"127.0.0.1"}, 502},
 		{"link-local metadata", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"169.254.169.254"}, 502},
 		{"no field", []config.OpaqueConnectRule{rule(private.Host, "reader")}, "reader", private.Host, []string{"100.64.0.10"}, 502},
@@ -130,13 +143,13 @@ func TestOpaqueConnectPrivateCIDRs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if test.status != http.StatusOK && len(dialed) != 0 {
+				t.Fatalf("refused request dialed %s", <-dialed)
+			}
 			if response.StatusCode != test.status {
 				t.Fatalf("got status %d, want %d", response.StatusCode, test.status)
 			}
 			if test.status != http.StatusOK {
-				if len(dialed) != 0 {
-					t.Fatalf("refused request dialed %s", <-dialed)
-				}
 				return
 			}
 			if address := <-dialed; address != test.dns[0]+":443" {

@@ -113,6 +113,7 @@ func TestOpaqueConnectPrivateCIDRs(t *testing.T) {
 		{"link-local metadata", []config.OpaqueConnectRule{private}, "reader", private.Host, []string{"169.254.169.254"}, 502},
 		{"no field", []config.OpaqueConnectRule{rule(private.Host, "reader")}, "reader", private.Host, []string{"100.64.0.10"}, 502},
 		{"unvalidated entry", []config.OpaqueConnectRule{rule(private.Host, "reader", "0.0.0.0/0")}, "reader", private.Host, []string{"100.64.0.10"}, 502},
+		{"empty list", []config.OpaqueConnectRule{rule(private.Host, "reader", []string{}...)}, "reader", private.Host, []string{"203.0.113.10"}, 502},
 		{"rule of another user", []config.OpaqueConnectRule{private}, "gateway", private.Host, []string{"100.64.0.10"}, 403},
 		{"own rule beside the rule of another user", []config.OpaqueConnectRule{private, rule("own.example.test", "gateway")},
 			"gateway", "own.example.test", []string{"100.64.0.10"}, 502},

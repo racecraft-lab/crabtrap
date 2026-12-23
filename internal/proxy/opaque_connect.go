@@ -99,7 +99,7 @@ func opaqueClientHello(client net.Conn, buffered io.Reader, host string) ([]byte
 // the inspecting proxy. A rule with allowed_private_cidrs reaches these ranges only.
 func dialOpaqueUpstream(ctx context.Context, rule config.OpaqueConnectRule) (net.Conn, error) {
 	host, port := rule.Host+".", strconv.Itoa(rule.Port)
-	if len(rule.AllowedPrivateCIDRs) == 0 {
+	if rule.AllowedPrivateCIDRs == nil {
 		return safeDialContext(ctx, "tcp", net.JoinHostPort(host, port), nil)
 	}
 	private, err := rule.PrivateNetworks()
@@ -122,8 +122,7 @@ func dialOpaqueUpstream(ctx context.Context, rule config.OpaqueConnectRule) (net
 }
 
 // isIPv4Inside refuses every 16-byte address, so an IPv6 answer that carries an
-// allowed IPv4 address never passes. The Go resolver also returns hosts file
-// entries as 16 bytes: these are refused too.
+// allowed IPv4 address never passes.
 func isIPv4Inside(ip net.IP, networks []*net.IPNet) bool {
 	return len(ip) == net.IPv4len && slices.ContainsFunc(networks, func(network *net.IPNet) bool { return network.Contains(ip) })
 }

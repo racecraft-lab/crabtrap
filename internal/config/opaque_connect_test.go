@@ -69,7 +69,7 @@ func TestOpaqueConnectRulePrivateCIDRs(t *testing.T) {
 }
 
 func TestLoadOpaqueConnectRulePrivateCIDRs(t *testing.T) {
-	for cidr, valid := range map[string]bool{"100.64.0.0/12": true, "127.0.0.0/12": false} {
+	for cidrs, valid := range map[string]bool{`["100.64.0.0/12"]`: true, `["127.0.0.0/12"]`: false, `[]`: false} {
 		path := filepath.Join(t.TempDir(), "gateway.yaml")
 		content := `
 proxy:
@@ -79,7 +79,7 @@ proxy:
       port: 443
       user_id: reader
       category: test
-      allowed_private_cidrs: ["` + cidr + `"]
+      allowed_private_cidrs: ` + cidrs + `
 tls: {ca_cert_path: ca.crt, ca_key_path: ca.key}
 approval: {mode: passthrough}
 audit: {output: stdout, format: json}
@@ -90,7 +90,7 @@ database: {url: "postgres://localhost/test"}
 		}
 		loaded, err := Load(path)
 		if (err == nil) != valid {
-			t.Fatalf("load with %s: %v", cidr, err)
+			t.Fatalf("load with %s: %v", cidrs, err)
 		}
 		if valid && len(loaded.Proxy.OpaqueConnectRules[0].AllowedPrivateCIDRs) != 1 {
 			t.Fatal("the loaded rule lost its private range")

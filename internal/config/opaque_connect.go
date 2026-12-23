@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -41,8 +42,11 @@ var opaquePrivateRanges = []netip.Prefix{
 }
 
 // PrivateNetworks returns the private ranges this rule may dial, or an error if
-// an entry is not an exact IPv4 CIDR of /12 or narrower inside one private range.
+// the list is present and empty, or an entry is not an exact IPv4 CIDR of /12 or narrower inside one private range.
 func (r OpaqueConnectRule) PrivateNetworks() ([]*net.IPNet, error) {
+	if r.AllowedPrivateCIDRs != nil && len(r.AllowedPrivateCIDRs) == 0 {
+		return nil, errors.New("allowed_private_cidrs must not be empty: remove the field or list a range")
+	}
 	var networks []*net.IPNet
 	for _, cidr := range r.AllowedPrivateCIDRs {
 		prefix, err := netip.ParsePrefix(cidr)

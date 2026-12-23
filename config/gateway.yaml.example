@@ -5,7 +5,8 @@ proxy:
   # every approval mode and require a matching authenticated gateway user.
   # Each reserved host needs an explicit port and matching TLS server name.
   # The client verifies the upstream certificate. Private DNS answers are
-  # rejected even if the inspecting proxy has a private CIDR exemption.
+  # rejected even if the inspecting proxy has a private CIDR exemption,
+  # unless the rule itself lists their range.
   # Only category and connection result are logged. HTTP paths and methods
   # inside a tunnel cannot be filtered, including on shared upstream servers.
   # opaque_connect_rules:
@@ -13,6 +14,11 @@ proxy:
   #     port: 443
   #     user_id: example-gateway
   #     category: external-service
+  #     # Optional. IPv4 ranges that this host may resolve to, for this rule only.
+  #     # Each is /12 or narrower, inside 10.0.0.0/8, 172.16.0.0/12,
+  #     # 192.168.0.0/16 or 100.64.0.0/10.
+  #     allowed_private_cidrs:
+  #       - "100.64.0.0/12"
   port: 8080
   read_timeout: 600s    # 10 minutes for long-polling
   write_timeout: 600s

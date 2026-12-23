@@ -104,9 +104,14 @@ func (h *Handler) relayOpaqueConnect(w http.ResponseWriter, r *http.Request, req
 
 	dialCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	// Use only validated DNS answers, and do not apply private CIDR exemptions.
+	// Use only validated DNS answers. Apply the exemptions of this rule, never the
+	// wider ones of the inspecting proxy.
 	authority := net.JoinHostPort(rule.Host+".", strconv.Itoa(rule.Port))
-	upstream, err := safeDialContext(dialCtx, "tcp", authority, nil)
+	var upstream net.Conn
+	private, err := rule.PrivateNetworks()
+	if err == nil {
+		upstream, err = safeDialContext(dialCtx, "tcp", authority, private)
+	}
 	if err != nil {
 		logOpaqueConnect(requestID, rule.Category, "upstream_rejected")
 		http.Error(w, "CONNECT upstream unavailable", http.StatusBadGateway)

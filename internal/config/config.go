@@ -82,6 +82,9 @@ type OpaqueConnectRule struct {
 	Port     int    `yaml:"port"`
 	UserID   string `yaml:"user_id"`
 	Category string `yaml:"category"`
+
+	// AllowedPrivateCIDRs, when set, are the only addresses this rule may dial.
+	AllowedPrivateCIDRs []string `yaml:"allowed_private_cidrs"`
 }
 
 // TLSConfig contains TLS/certificate settings

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -94,6 +95,38 @@ func opaqueClientHello(client net.Conn, buffered io.Reader, host string) ([]byte
 	return prefix.Bytes(), accepted
 }
 
+// dialOpaqueUpstream uses only validated DNS answers, and never the exemptions of
+// the inspecting proxy. A rule with allowed_private_cidrs reaches these ranges only.
+func dialOpaqueUpstream(ctx context.Context, rule config.OpaqueConnectRule) (net.Conn, error) {
+	host, port := rule.Host+".", strconv.Itoa(rule.Port)
+	if rule.AllowedPrivateCIDRs == nil {
+		return safeDialContext(ctx, "tcp", net.JoinHostPort(host, port), nil)
+	}
+	private, err := rule.PrivateNetworks()
+	if err != nil {
+		return nil, err
+	}
+	answers, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(answers) == 0 {
+		return nil, errors.New("opaque CONNECT: no DNS answer")
+	}
+	for _, answer := range answers {
+		if !isIPv4Inside(answer.IP, private) {
+			return nil, errors.New("opaque CONNECT: a DNS answer is outside the ranges of the rule")
+		}
+	}
+	return dialValidated(ctx, "tcp", net.JoinHostPort(answers[0].IP.String(), port))
+}
+
+// isIPv4Inside refuses every 16-byte address, so an IPv6 answer that carries an
+// allowed IPv4 address never passes.
+func isIPv4Inside(ip net.IP, networks []*net.IPNet) bool {
+	return len(ip) == net.IPv4len && slices.ContainsFunc(networks, func(network *net.IPNet) bool { return network.Contains(ip) })
+}
+
 func (h *Handler) relayOpaqueConnect(w http.ResponseWriter, r *http.Request, requestID string, rule config.OpaqueConnectRule) {
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -104,9 +137,7 @@ func (h *Handler) relayOpaqueConnect(w http.ResponseWriter, r *http.Request, req
 
 	dialCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	// Use only validated DNS answers, and do not apply private CIDR exemptions.
-	authority := net.JoinHostPort(rule.Host+".", strconv.Itoa(rule.Port))
-	upstream, err := safeDialContext(dialCtx, "tcp", authority, nil)
+	upstream, err := dialOpaqueUpstream(dialCtx, rule)
 	if err != nil {
 		logOpaqueConnect(requestID, rule.Category, "upstream_rejected")
 		http.Error(w, "CONNECT upstream unavailable", http.StatusBadGateway)

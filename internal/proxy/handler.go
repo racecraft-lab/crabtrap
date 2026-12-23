@@ -190,12 +190,12 @@ func safeDialContext(ctx context.Context, network, addr string, allowedCIDRs []*
 
 	// All IPs are public — dial directly to the first validated IP to avoid a
 	// second DNS lookup (TOCTOU / DNS rebinding protection).
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	return dialValidated(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
 }
+
+// dialValidated connects to an IP address that the caller has checked.
+// Tests replace it to observe that address.
+var dialValidated = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 
 // safeResolveAndCheckHost resolves a hostname, checks that no resolved IP
 // falls within blocked ranges, and returns a validated IP address that callers
